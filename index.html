@@ -1,0 +1,2213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Dragon Slayer">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#400000">
+<meta name="description" content="Dragon Slayer — fight the dragon with Steve!">
+<meta name="format-detection" content="telephone=no">
+<title>Dragon Slayer</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #000; color: #fff; font-family: system-ui, -apple-system, sans-serif; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; height: 100%; }
+  body { display: flex; align-items: center; justify-content: center; }
+  #game-container { width: 100%; height: 100%; }
+  canvas { display: block; }
+  #splash { position: fixed; inset: 0; background: linear-gradient(180deg, #200000 0%, #800000 50%, #FF6020 100%); display: flex; flex-direction: column; align-items: center; justify-content: center; z-index: 1000; transition: opacity 0.4s ease; }
+  #splash.hide { opacity: 0; pointer-events: none; }
+  .splash-title { font-size: clamp(32px, 9vw, 56px); font-weight: 900; color: #FFE060; letter-spacing: 4px; text-shadow: 0 4px 0 #401000, 0 8px 16px rgba(0,0,0,0.6); }
+  .splash-sub { font-size: clamp(14px, 4vw, 18px); color: #fff; opacity: 0.95; margin-top: 16px; letter-spacing: 1px; }
+  .splash-loader { margin-top: 32px; width: 36px; height: 36px; border: 3px solid rgba(255,224,96,0.3); border-top-color: #FFE060; border-radius: 50%; animation: spin 0.9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div id="splash">
+  <div class="splash-title">DRAGON SLAYER</div>
+  <div class="splash-sub">Defeat the dragon!</div>
+  <div class="splash-loader"></div>
+</div>
+<div id="game-container"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/phaser/3.80.1/phaser.min.js"></script>
+<script>
+window.hideSplash = () => {
+  const s = document.getElementById('splash');
+  if (s) { s.classList.add('hide'); setTimeout(() => s.remove(), 500); }
+};
+
+// ══════════════════════════════════════════════════════════════════
+// CONFIG
+// ══════════════════════════════════════════════════════════════════
+const STORE_KEY = "dragonslayer:v1";
+const TILE = 48;
+const ARENA_W = 40; // tiles wide — bigger for exploration
+const ARENA_H = 14; // tiles tall
+const ARENA_PIXEL_W = ARENA_W * TILE; // 1920
+const ARENA_PIXEL_H = ARENA_H * TILE; // 672
+
+// Dragon types — one per level. We'll build Level 1 first.
+const DRAGONS = [
+  { id: 1, name: "Fire Dragon",   color: 0xE04040, glow: 0xFFA040, hits: 8,  speed: 1.0,  attackTime: 1500, recoverTime: 1500, biome: "lava" },
+  { id: 2, name: "Ice Dragon",    color: 0x80E0FF, glow: 0xFFFFFF, hits: 12, speed: 1.2,  attackTime: 1300, recoverTime: 1200, biome: "ice" },
+  // Level 3: ZOMBIE HORDE — a totally different gameplay mode (waves + boss),
+  // not a flying dragon. The "dragonDef" is reused for HUD / unlock plumbing,
+  // but the scene branches into wave logic when biome === "zombie".
+  { id: 3, name: "Zombie King",   color: 0x80A060, glow: 0xC0FF60, hits: 16, speed: 1.4,  attackTime: 1100, recoverTime: 1000, biome: "zombie" },
+  { id: 4, name: "Shadow Dragon", color: 0x6040A0, glow: 0xC080FF, hits: 20, speed: 1.7,  attackTime: 950,  recoverTime: 900, biome: "void" },
+  { id: 5, name: "King Dragon",   color: 0xFFE060, glow: 0xFFFFFF, hits: 30, speed: 2.0,  attackTime: 800,  recoverTime: 800, biome: "throne" },
+];
+
+// ══════════════════════════════════════════════════════════════════
+// WEAPONS — Steve can switch between weapons mid-battle
+// ══════════════════════════════════════════════════════════════════
+const WEAPONS = [
+  // Axe — balanced, default. Quick swing, normal damage.
+  { id: "axe",    name: "Axe",    icon: "🪓", range: 110, damage: 1, cooldown: 350, swingDur: 200, ranged: false },
+  // Hammer — slow but powerful. Big slam with shockwave.
+  { id: "hammer", name: "Hammer", icon: "🔨", range: 95,  damage: 2, cooldown: 650, swingDur: 280, ranged: false },
+  // Bow — long range, fires arrows. Can hit dragon mid-air without being close.
+  { id: "bow",    name: "Bow",    icon: "🏹", range: 9999, damage: 1, cooldown: 500, swingDur: 120, ranged: true },
+];
+
+let STATE = {
+  level: 1, // current dragon level
+  highestLevel: 1, // unlocked
+};
+
+function loadGame() {
+  try {
+    const raw = localStorage.getItem(STORE_KEY);
+    if (raw) {
+      const saved = JSON.parse(raw);
+      if (saved.level) STATE.level = saved.level;
+      if (saved.highestLevel) STATE.highestLevel = saved.highestLevel;
+    }
+  } catch (e) {}
+}
+function saveGame() {
+  try { localStorage.setItem(STORE_KEY, JSON.stringify(STATE)); } catch (e) {}
+}
+loadGame();
+
+// ══════════════════════════════════════════════════════════════════
+// AUDIO — Web Audio API
+// ══════════════════════════════════════════════════════════════════
+const Audio = {
+  ctx: null,
+  init() { if (!this.ctx) try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch {} },
+  blip(freq, dur = 0.08, vol = 0.15, type = "square") {
+    this.init(); if (!this.ctx) return;
+    const o = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    o.type = type; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol, this.ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + dur);
+    o.connect(g); g.connect(this.ctx.destination);
+    o.start(); o.stop(this.ctx.currentTime + dur);
+  },
+  // Sword swing — short whoosh
+  swing() { this.blip(800, 0.06, 0.08, "triangle"); setTimeout(() => this.blip(400, 0.05, 0.06, "triangle"), 30); },
+  // Hit dragon — satisfying thwack
+  hit() {
+    this.blip(150, 0.08, 0.18, "sawtooth");
+    setTimeout(() => this.blip(80, 0.12, 0.15, "square"), 20);
+  },
+  // Steve gets hurt — pained
+  hurt() { this.blip(200, 0.15, 0.18, "sawtooth"); setTimeout(() => this.blip(160, 0.1, 0.12, "sawtooth"), 60); },
+  // Jump — light pop
+  jump() { this.blip(440, 0.1, 0.08, "triangle"); },
+  // Land — soft thud
+  land() { this.blip(120, 0.06, 0.06, "sine"); },
+  // Dragon roar — low rumble
+  roar() {
+    this.init(); if (!this.ctx) return;
+    const o = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    o.type = "sawtooth";
+    o.frequency.setValueAtTime(80, this.ctx.currentTime);
+    o.frequency.linearRampToValueAtTime(180, this.ctx.currentTime + 0.4);
+    o.frequency.linearRampToValueAtTime(60, this.ctx.currentTime + 0.7);
+    g.gain.setValueAtTime(0.18, this.ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + 0.7);
+    o.connect(g); g.connect(this.ctx.destination);
+    o.start(); o.stop(this.ctx.currentTime + 0.7);
+  },
+  // Fire breath — sustained
+  fire() {
+    this.init(); if (!this.ctx) return;
+    const o = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    o.type = "sawtooth";
+    o.frequency.value = 180;
+    g.gain.setValueAtTime(0.1, this.ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + 0.5);
+    // Add noise for fire crackling
+    const buffer = this.ctx.createBuffer(1, this.ctx.sampleRate * 0.5, this.ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * 0.4;
+    const noise = this.ctx.createBufferSource();
+    noise.buffer = buffer;
+    const ng = this.ctx.createGain();
+    ng.gain.setValueAtTime(0.06, this.ctx.currentTime);
+    ng.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + 0.5);
+    o.connect(g); g.connect(this.ctx.destination);
+    noise.connect(ng); ng.connect(this.ctx.destination);
+    o.start(); o.stop(this.ctx.currentTime + 0.5);
+    noise.start(); noise.stop(this.ctx.currentTime + 0.5);
+  },
+  victory() {
+    this.blip(523, 0.15, 0.15, "triangle"); // C
+    setTimeout(() => this.blip(659, 0.15, 0.15, "triangle"), 150); // E
+    setTimeout(() => this.blip(784, 0.15, 0.15, "triangle"), 300); // G
+    setTimeout(() => this.blip(1047, 0.3, 0.18, "triangle"), 450); // C
+  },
+  defeat() {
+    this.blip(300, 0.3, 0.15, "sawtooth");
+    setTimeout(() => this.blip(200, 0.4, 0.15, "sawtooth"), 200);
+  },
+  click() { this.blip(660, 0.04, 0.08); },
+};
+
+// ══════════════════════════════════════════════════════════════════
+// VIRTUAL JOYSTICK — horizontal only
+// ══════════════════════════════════════════════════════════════════
+class VirtualJoystick {
+  constructor(scene) {
+    this.scene = scene;
+    this.dx = 0;
+    this.active = false;
+    this.startX = 0;
+    this.pointerId = null;
+    // Joystick anchored to bottom-left — tucked into corner so it doesn't cover Steve when he's on the left side of the world
+    this.baseX = 60;
+    this.baseY = scene.scale.height - 130;
+    // Lower alpha (0.10 fill, 0.35 stroke) so Steve is visible even when the ring overlaps him
+    this.outerRing = scene.add.circle(this.baseX, this.baseY, 46, 0xFFFFFF, 0.10)
+      .setStrokeStyle(2.5, 0xFFFFFF, 0.35).setDepth(900).setScrollFactor(0);
+    this.innerDot = scene.add.circle(this.baseX, this.baseY, 20, 0xFFFFFF, 0.45).setDepth(901).setScrollFactor(0);
+    scene.input.on("pointerdown", this.onDown, this);
+    scene.input.on("pointermove", this.onMove, this);
+    scene.input.on("pointerup", this.onUp, this);
+    scene.input.on("pointercancel", this.onUp, this);
+    // Keep position pinned to bottom-left if the viewport changes (Safari URL bar collapsing/expanding)
+    this._onResize = () => {
+      this.baseY = scene.scale.height - 130;
+      if (!this.active) {
+        this.outerRing.setPosition(this.baseX, this.baseY);
+        this.innerDot.setPosition(this.baseX, this.baseY);
+      }
+    };
+    scene.scale.on("resize", this._onResize);
+  }
+  onDown(pointer) {
+    const W = this.scene.scale.width, H = this.scene.scale.height;
+    if (pointer.x > W * 0.4) return;
+    if (pointer.y < H * 0.5) return;
+    if (this.active) return;
+    this.active = true;
+    this.pointerId = pointer.id;
+    this.startX = pointer.x;
+    this.outerRing.setPosition(pointer.x, pointer.y);
+    this.innerDot.setPosition(pointer.x, pointer.y);
+  }
+  onMove(pointer) {
+    if (!this.active || pointer.id !== this.pointerId) return;
+    let dx = pointer.x - this.startX;
+    const max = 60;
+    if (Math.abs(dx) > max) dx = Math.sign(dx) * max;
+    this.dx = dx / max;
+    this.innerDot.setPosition(this.startX + dx, this.outerRing.y);
+  }
+  onUp(pointer) {
+    if (pointer.id !== this.pointerId) return;
+    this.active = false; this.pointerId = null;
+    this.dx = 0;
+    this.innerDot.setPosition(this.outerRing.x, this.outerRing.y);
+  }
+  destroy() {
+    this.outerRing?.destroy(); this.innerDot?.destroy();
+    this.scene.input.off("pointerdown", this.onDown, this);
+    this.scene.input.off("pointermove", this.onMove, this);
+    this.scene.input.off("pointerup", this.onUp, this);
+    if (this._onResize) this.scene.scale.off("resize", this._onResize);
+  }
+}
+
+// ══════════════════════════════════════════════════════════════════
+// BATTLE SCENE
+// ══════════════════════════════════════════════════════════════════
+class BattleScene extends Phaser.Scene {
+  constructor() { super("BattleScene"); }
+
+  create() {
+    window.hideSplash && window.hideSplash();
+    const W = this.scale.width, H = this.scale.height;
+    this.W = W; this.H = H;
+
+    // Get current dragon
+    this.dragonDef = DRAGONS[STATE.level - 1] || DRAGONS[0];
+
+    // Camera bounds
+    this.cameras.main.setBounds(0, 0, ARENA_PIXEL_W, ARENA_PIXEL_H);
+
+    // Sky background — color shifts per biome
+    const skyBg = this.add.graphics().setScrollFactor(0).setDepth(-100);
+    if (this.dragonDef.biome === "ice") {
+      skyBg.fillGradientStyle(0x4060A0, 0x4060A0, 0xC0E0FF, 0xC0E0FF);
+    } else if (this.dragonDef.biome === "zombie") {
+      // Zombie graveyard: deep purple-black night with a sickly green moon glow
+      skyBg.fillGradientStyle(0x100818, 0x100818, 0x301840, 0x301840);
+    } else {
+      skyBg.fillGradientStyle(0x401818, 0x401818, 0x803020, 0x803020);
+    }
+    skyBg.fillRect(0, 0, W, H);
+
+    // Zombie biome: full moon in the sky
+    if (this.dragonDef.biome === "zombie") {
+      const moon = this.add.circle(W * 0.78, 60, 32, 0xE0E8C0).setScrollFactor(0).setDepth(-95).setAlpha(0.95);
+      const moonHalo = this.add.circle(W * 0.78, 60, 50, 0xC0FFC0, 0.18).setScrollFactor(0).setDepth(-96);
+      this.tweens.add({ targets: moonHalo, alpha: { from: 0.12, to: 0.25 }, scale: { from: 1, to: 1.15 }, duration: 2400, yoyo: true, repeat: -1 });
+    }
+
+    // Distant mountains (parallax)
+    this.drawMountains();
+    // Castle towers in background
+    this.drawCastleBackground();
+    // Arena floor (lava pit at the bottom!)
+    this.drawArena();
+
+    // Dragon!
+    this.createDragon();
+    // Steve
+    this.createSteve();
+
+    // Camera follows steve loosely
+    this.cameras.main.startFollow(this.steve, true, 0.08, 0.08);
+    this.cameras.main.setDeadzone(W * 0.2, H * 0.5);
+    // Push Steve's screen position firmly into the LEFT THIRD of the viewport so he never
+    // ends up under the right-side action buttons (FIGHT/JUMP/SWAP).
+    // Phaser's followOffset shifts the camera RIGHT relative to the target — meaning Steve
+    // appears LEFT of camera center. A large offset (~150px) keeps him well clear of the buttons.
+    this.cameras.main.setFollowOffset(150, 0);
+
+    // UI: hearts, dragon HP bar, level label, action buttons
+    this.drawHUD();
+    this.drawActionButtons();
+
+    // Joystick for movement
+    this.joystick = new VirtualJoystick(this);
+
+    // Ice biome — set up snowflake spawner + slippery flag
+    this.setupIceBiomeEffects();
+
+    // Zombie biome — start the wave system
+    this.setupZombieBiomeEffects();
+
+    // Game state
+    this.gameOver = false;
+    this.victory = false;
+    this.steveInvincible = false;
+
+    // Hit-stop tracker (freezes physics during hits for game-feel)
+    this.hitStopUntil = 0;
+
+    // Welcome message — varies by biome
+    const welcomeMsg = {
+      ice: "Brrr! The frozen north awaits...",
+      zombie: "🧟 Defeat 12 zombies! 🧟",
+    }[this.dragonDef.biome] || "Explore the world!";
+    const findMsg = {
+      ice: "Find the Ice Dragon →",
+      zombie: "Then face the Zombie King!",
+    }[this.dragonDef.biome] || "Find the dragon's lair →";
+    this.time.delayedCall(600, () => {
+      this.showText(this.W / 2, this.H * 0.25, welcomeMsg, "#80E5FF", 22, 2200);
+    });
+    this.time.delayedCall(2400, () => {
+      if (!this.dragonArrived && !this.gameOver) {
+        this.showText(this.W / 2, this.H * 0.25, findMsg, "#FFE060", 18, 2000);
+      }
+    });
+  }
+
+  drawMountains() {
+    const g = this.add.graphics().setScrollFactor(0.3).setDepth(-80);
+    g.fillStyle(0x301010, 1);
+    let x = -100;
+    while (x < this.W + 100) {
+      const peakH = 80 + Math.random() * 100;
+      g.fillTriangle(x, this.H - 100, x + 80, this.H - 100 - peakH, x + 160, this.H - 100);
+      x += 100;
+    }
+  }
+
+  drawCastleBackground() {
+    const g = this.add.graphics().setScrollFactor(0.6).setDepth(-60);
+    // 3 castle towers
+    [200, this.W / 2, this.W - 200].forEach((cx) => {
+      g.fillStyle(0x402028, 1);
+      g.fillRect(cx - 30, this.H * 0.4, 60, this.H * 0.5);
+      // Battlements
+      g.fillRect(cx - 30, this.H * 0.4 - 8, 12, 8);
+      g.fillRect(cx - 8, this.H * 0.4 - 8, 12, 8);
+      g.fillRect(cx + 14, this.H * 0.4 - 8, 12, 8);
+      // Window
+      g.fillStyle(0xFFE060, 0.7);
+      g.fillRect(cx - 6, this.H * 0.5, 12, 18);
+    });
+  }
+
+  drawArena() {
+    const groundY = ARENA_PIXEL_H - 4 * TILE;
+    this.groundY = groundY;
+    const isIce = this.dragonDef.biome === "ice";
+    const isZombie = this.dragonDef.biome === "zombie";
+
+    // Three zones along the world width:
+    //   Forest/Tundra/Graveyard outskirts (cols 0-13)
+    //   Path (cols 14-26)
+    //   Lair / Crypt (cols 27-39)
+    const FOREST_END = 14;
+    const PATH_END = 27;
+
+    // Per-biome palettes — top surface, underneath, etc.
+    let palette;
+    if (isIce) {
+      palette = {
+        forestTop: 0xE0F0FF, forestTopStroke: 0x80A0C0,
+        forestUnder: 0x6080A0, forestUnderStroke: 0x304060,
+        pathTop: 0xA8C0D8, pathTopStroke: 0x506880,
+        pathUnder: 0x506880, pathUnderStroke: 0x203040,
+        lairTop: 0xC0DCEC, lairTopStroke: 0x506880,
+        lairUnder: 0x6080A0, lairUnderStroke: 0x304060,
+      };
+    } else if (isZombie) {
+      // Graveyard: muted greens/grays, dirty earth beneath
+      palette = {
+        forestTop: 0x4A6038, forestTopStroke: 0x283820,
+        forestUnder: 0x382818, forestUnderStroke: 0x1A1208,
+        pathTop: 0x584830, pathTopStroke: 0x2A2010,
+        pathUnder: 0x2A2010, pathUnderStroke: 0x1A1208,
+        lairTop: 0x484048, lairTopStroke: 0x202028,
+        lairUnder: 0x282028, lairUnderStroke: 0x100818,
+      };
+    } else {
+      palette = {
+        forestTop: 0x5DBE9A, forestTopStroke: 0x3E8E6C,
+        forestUnder: 0x8B5A2B, forestUnderStroke: 0x5C3A1A,
+        pathTop: 0xA08070, pathTopStroke: 0x504030,
+        pathUnder: 0x6A5040, pathUnderStroke: 0x301808,
+        lairTop: 0x808890, lairTopStroke: 0x404850,
+        lairUnder: 0x606068, lairUnderStroke: 0x303038,
+      };
+    }
+
+    for (let x = 0; x < ARENA_W; x++) {
+      let topColor, topStroke, underColor, underStroke;
+      if (x < FOREST_END) {
+        topColor = palette.forestTop; topStroke = palette.forestTopStroke;
+        underColor = palette.forestUnder; underStroke = palette.forestUnderStroke;
+      } else if (x < PATH_END) {
+        topColor = palette.pathTop; topStroke = palette.pathTopStroke;
+        underColor = palette.pathUnder; underStroke = palette.pathUnderStroke;
+      } else {
+        topColor = palette.lairTop; topStroke = palette.lairTopStroke;
+        underColor = palette.lairUnder; underStroke = palette.lairUnderStroke;
+      }
+      // Top surface row
+      this.add.rectangle(x * TILE + TILE / 2, groundY + TILE / 2, TILE - 1, TILE - 1, topColor)
+        .setStrokeStyle(2, topStroke).setDepth(10);
+      // Texture details per zone
+      if (isIce) {
+        // Snow sparkles + small icicles hanging from edges
+        if (Math.random() < 0.5) {
+          this.add.circle(x * TILE + Math.random() * TILE, groundY + 4 + Math.random() * 6, 1.5, 0xFFFFFF, 0.8).setDepth(11);
+        }
+        if (x < FOREST_END && Math.random() < 0.3) {
+          this.add.circle(x * TILE + 12 + Math.random() * 24, groundY + 4, 4, 0xFFFFFF).setDepth(11);
+        }
+      } else if (isZombie) {
+        // Sickly grass blades + scattered bones / dirt mounds
+        if (x < FOREST_END) {
+          this.add.rectangle(x * TILE + 12, groundY + 6, 2, 5, 0x607048).setDepth(11);
+          this.add.rectangle(x * TILE + 28, groundY + 7, 2, 6, 0x506038).setDepth(11);
+        }
+        if (Math.random() < 0.15) {
+          // Bone fragment
+          this.add.rectangle(x * TILE + Math.random() * TILE, groundY + 6 + Math.random() * 4, 5, 2, 0xE0E0C8).setDepth(11);
+        }
+      } else if (x < FOREST_END) {
+        this.add.rectangle(x * TILE + 12, groundY + 6, 3, 6, 0x80E0A8).setDepth(11);
+        this.add.rectangle(x * TILE + 24, groundY + 6, 3, 7, 0x80E0A8).setDepth(11);
+        this.add.rectangle(x * TILE + 36, groundY + 6, 3, 6, 0x80E0A8).setDepth(11);
+      } else if (x < PATH_END) {
+        this.add.circle(x * TILE + 14, groundY + 14, 3, 0x504030).setDepth(11);
+        this.add.circle(x * TILE + 32, groundY + 22, 2, 0x504030).setDepth(11);
+      } else {
+        this.add.circle(x * TILE + TILE / 2 - 8, groundY + TILE / 2 - 6, 2, 0x606870).setDepth(11);
+        this.add.circle(x * TILE + TILE / 2 + 6, groundY + TILE / 2 + 4, 2, 0x606870).setDepth(11);
+      }
+      // Underneath rows
+      for (let y = 1; y < 4; y++) {
+        this.add.rectangle(x * TILE + TILE / 2, groundY + y * TILE + TILE / 2, TILE - 1, TILE - 1, underColor)
+          .setStrokeStyle(2, underStroke).setDepth(10);
+      }
+    }
+
+    // Hazard pit — biome-specific
+    const hazardY = ARENA_PIXEL_H - 16;
+    const hazardStartX = PATH_END * TILE;
+    const hazardW = (ARENA_W - PATH_END) * TILE;
+    if (isIce) {
+      const ice = this.add.rectangle(hazardStartX + hazardW / 2, hazardY, hazardW, 32, 0xA0D0F0).setDepth(5);
+      this.tweens.add({ targets: ice, alpha: { from: 0.7, to: 1 }, duration: 1600, yoyo: true, repeat: -1 });
+      for (let i = 0; i < 6; i++) {
+        const cx = hazardStartX + Math.random() * hazardW;
+        this.add.line(0, 0, cx, hazardY - 6, cx + (Math.random() - 0.5) * 16, hazardY + 6, 0x6080A0).setLineWidth(1).setDepth(6);
+      }
+    } else if (isZombie) {
+      // No lava in graveyard — instead, dark pool of murk where zombies emerge from
+      const murk = this.add.rectangle(hazardStartX + hazardW / 2, hazardY, hazardW, 24, 0x2A3018, 0.85).setDepth(5);
+      this.tweens.add({ targets: murk, alpha: { from: 0.7, to: 1 }, duration: 1800, yoyo: true, repeat: -1 });
+    } else {
+      const lavaBg = this.add.rectangle(hazardStartX + hazardW / 2, hazardY, hazardW, 32, 0xFF4020).setDepth(5);
+      this.tweens.add({ targets: lavaBg, alpha: { from: 0.7, to: 1 }, duration: 800, yoyo: true, repeat: -1 });
+    }
+
+    // Platforms for jumping — placed across all zones for variety
+    this.platforms = [
+      { x: 5 * TILE, y: groundY - 3 * TILE, w: 3 * TILE, theme: "wood" },
+      { x: 10 * TILE, y: groundY - 2 * TILE, w: 2 * TILE, theme: "wood" },
+      { x: 16 * TILE, y: groundY - 3 * TILE, w: 2 * TILE, theme: "stone" },
+      { x: 21 * TILE, y: groundY - 4 * TILE, w: 3 * TILE, theme: "stone" },
+      { x: 30 * TILE, y: groundY - 3 * TILE, w: 3 * TILE, theme: "wood" },
+      { x: 35 * TILE, y: groundY - 3 * TILE, w: 3 * TILE, theme: "wood" },
+    ];
+    this.platforms.forEach(p => {
+      let platColor, platStroke;
+      if (isIce) {
+        platColor = 0xC0E0F8; platStroke = 0x4080A8;
+      } else if (isZombie) {
+        // Mossy stone slabs — gray with greenish tinge
+        platColor = 0x4A5048; platStroke = 0x202828;
+      } else {
+        platColor = p.theme === "stone" ? 0x808890 : 0x6A4030;
+        platStroke = p.theme === "stone" ? 0x404850 : 0x401808;
+      }
+      for (let i = 0; i < p.w / TILE; i++) {
+        this.add.rectangle(p.x + i * TILE + TILE / 2, p.y + TILE / 2, TILE - 1, TILE - 1, platColor)
+          .setStrokeStyle(2, platStroke).setDepth(10);
+        if (!isIce && !isZombie && p.theme === "wood") {
+          this.add.line(0, 0, p.x + i * TILE + 4, p.y + TILE / 2, p.x + i * TILE + TILE - 4, p.y + TILE / 2, 0x301008).setDepth(11);
+        } else if (isIce) {
+          this.add.line(0, 0, p.x + i * TILE + 16, p.y + TILE, p.x + i * TILE + 16, p.y + TILE + 4, 0xFFFFFF).setLineWidth(1.5).setDepth(11);
+          this.add.line(0, 0, p.x + i * TILE + 32, p.y + TILE, p.x + i * TILE + 32, p.y + TILE + 5, 0xFFFFFF).setLineWidth(1.5).setDepth(11);
+        } else if (isZombie) {
+          // Moss patches on top
+          this.add.rectangle(p.x + i * TILE + 12, p.y + 4, 10, 2, 0x607048).setDepth(11);
+          this.add.rectangle(p.x + i * TILE + 32, p.y + 5, 6, 2, 0x506038).setDepth(11);
+        }
+      }
+    });
+
+    // Save zone boundaries for triggers
+    this.zoneForestEnd = FOREST_END * TILE;
+    this.zonePathEnd = PATH_END * TILE;
+
+    // Add scenery and pickups
+    this.drawScenery();
+    this.spawnPickups();
+  }
+
+  drawScenery() {
+    const groundY = this.groundY;
+    const isIce = this.dragonDef.biome === "ice";
+    const isZombie = this.dragonDef.biome === "zombie";
+
+    // ── Forest/Tundra/Graveyard zone (cols 0-13) ──
+    [2, 4, 9, 12].forEach(col => {
+      const tx = col * TILE + TILE / 2 + (Math.random() - 0.5) * 20;
+      const ty = groundY;
+      if (isIce) {
+        const trunk = this.add.rectangle(tx, ty - 30, 8, 38, 0x4A2E1C).setStrokeStyle(2, 0x201008).setDepth(8);
+        const layer1 = this.add.triangle(tx, ty - 36, 0, 0, -22, 26, 22, 26, 0x205038).setStrokeStyle(2, 0x103020).setDepth(8);
+        const layer2 = this.add.triangle(tx, ty - 56, 0, 0, -18, 22, 18, 22, 0x305840).setStrokeStyle(2, 0x103020).setDepth(8);
+        const layer3 = this.add.triangle(tx, ty - 72, 0, 0, -14, 18, 14, 18, 0x406050).setStrokeStyle(2, 0x103020).setDepth(8);
+        this.add.triangle(tx, ty - 36, 0, 0, -10, 10, 10, 10, 0xFFFFFF).setDepth(9);
+        this.add.triangle(tx, ty - 56, 0, 0, -8, 8, 8, 8, 0xFFFFFF).setDepth(9);
+        this.add.triangle(tx, ty - 72, 0, 0, -6, 6, 6, 6, 0xFFFFFF).setDepth(9);
+      } else if (isZombie) {
+        // Mix of GRAVESTONES and DEAD TREES — 50/50 per spot
+        if (col % 2 === 0) {
+          // Gravestone — gray rounded rectangle with cross + RIP
+          const stone = this.add.rectangle(tx, ty - 22, 26, 36, 0x707880).setStrokeStyle(2, 0x303838).setDepth(8);
+          const top = this.add.circle(tx, ty - 38, 13, 0x707880).setStrokeStyle(2, 0x303838).setDepth(8);
+          // Cross etched on
+          this.add.rectangle(tx, ty - 30, 2, 14, 0x404848).setDepth(9);
+          this.add.rectangle(tx, ty - 32, 8, 2, 0x404848).setDepth(9);
+          // RIP text
+          const rip = this.add.text(tx, ty - 18, "RIP", {
+            fontFamily: "system-ui", fontSize: 8, fontStyle: "bold", color: "#202828",
+          }).setOrigin(0.5).setDepth(9);
+        } else {
+          // Dead twisted tree
+          const trunk = this.add.rectangle(tx, ty - 32, 8, 50, 0x3A2A18).setStrokeStyle(2, 0x180A04).setDepth(8);
+          // A few angled branches (lines)
+          this.add.line(0, 0, tx, ty - 50, tx - 14, ty - 60, 0x3A2A18).setLineWidth(3).setDepth(8);
+          this.add.line(0, 0, tx, ty - 56, tx + 12, ty - 64, 0x3A2A18).setLineWidth(3).setDepth(8);
+          this.add.line(0, 0, tx - 14, ty - 60, tx - 18, ty - 70, 0x3A2A18).setLineWidth(2).setDepth(8);
+          this.add.line(0, 0, tx + 12, ty - 64, tx + 18, ty - 70, 0x3A2A18).setLineWidth(2).setDepth(8);
+        }
+      } else {
+        const trunk = this.add.rectangle(tx, ty - 38, 12, 56, 0x6A4030).setStrokeStyle(2, 0x301808).setDepth(8);
+        const leaves1 = this.add.circle(tx, ty - 70, 26, 0x3E8E6C).setStrokeStyle(2, 0x205040).setDepth(8);
+        const leaves2 = this.add.circle(tx - 14, ty - 60, 20, 0x5DBE9A).setStrokeStyle(2, 0x205040).setDepth(8);
+        const leaves3 = this.add.circle(tx + 14, ty - 60, 20, 0x5DBE9A).setStrokeStyle(2, 0x205040).setDepth(8);
+        this.tweens.add({ targets: [leaves1, leaves2, leaves3], x: '+=3', duration: 2400 + Math.random() * 800, yoyo: true, repeat: -1, ease: "Sine.easeInOut" });
+      }
+    });
+
+    // Welcome sign in the forest
+    const signX = 1 * TILE + TILE / 2;
+    const signY = groundY - 36;
+    const signPost = this.add.rectangle(signX, signY + 12, 4, 24, 0x6A4030).setStrokeStyle(1, 0x301008).setDepth(8);
+    const signBoard = this.add.rectangle(signX, signY - 8, 70, 24, 0xC09060).setStrokeStyle(2, 0x6A4030).setDepth(8);
+    const signText = this.add.text(signX, signY - 8, "→ Dragon", {
+      fontFamily: "system-ui", fontSize: 10, fontStyle: "bold", color: "#301008",
+    }).setOrigin(0.5).setDepth(9);
+
+    // ── Mountain path zone (cols 14-26) ──
+    // Boulders along the path
+    [16, 20, 25].forEach(col => {
+      const bx = col * TILE + TILE / 2;
+      const by = groundY - 12;
+      this.add.ellipse(bx, by, 30, 24, 0x504030).setStrokeStyle(2, 0x201008).setDepth(9);
+      this.add.ellipse(bx - 4, by - 4, 18, 14, 0x6A5040).setDepth(9);
+    });
+
+    // Warning sign at start of mountain path
+    const warnX = 14 * TILE + TILE / 2;
+    const warnY = groundY - 36;
+    this.add.rectangle(warnX, warnY + 12, 4, 24, 0x6A4030).setStrokeStyle(1, 0x301008).setDepth(8);
+    this.add.rectangle(warnX, warnY - 8, 80, 26, 0xFF8030).setStrokeStyle(2, 0x804020).setDepth(8);
+    this.add.text(warnX, warnY - 8, "⚠️ BEWARE", {
+      fontFamily: "system-ui", fontSize: 10, fontStyle: "bold", color: "#FFFFFF",
+    }).setOrigin(0.5).setDepth(9);
+
+    // ── Lair zone (cols 27-39) ──
+    // Skull decorations on the ground
+    [28, 33, 38].forEach(col => {
+      const sx = col * TILE + TILE / 2;
+      const sy = groundY - 8;
+      this.add.text(sx, sy, "💀", { fontSize: 14 }).setOrigin(0.5).setDepth(9).setAlpha(0.7);
+    });
+
+    // Lair entry portal — a stone arch at col 27
+    const archX = 27 * TILE - 8;
+    const archY = groundY - 60;
+    this.add.rectangle(archX, archY, 6, 80, 0x404040).setStrokeStyle(2, 0x202020).setDepth(8);
+    this.add.rectangle(archX + 60, archY, 6, 80, 0x404040).setStrokeStyle(2, 0x202020).setDepth(8);
+    this.add.rectangle(archX + 30, archY - 36, 70, 8, 0x404040).setStrokeStyle(2, 0x202020).setDepth(8);
+    // Glow inside the arch
+    const archGlow = this.add.rectangle(archX + 30, archY, 50, 70, 0xFF4020, 0.3).setDepth(7);
+    this.tweens.add({ targets: archGlow, alpha: { from: 0.2, to: 0.5 }, duration: 1500, yoyo: true, repeat: -1 });
+  }
+
+  spawnPickups() {
+    this.pickups = [];
+    const groundY = this.groundY;
+
+    // 2 heart pickups along the way (forest + mountain path)
+    [
+      { x: 8 * TILE, y: groundY - 1.5 * TILE, type: "heart" },
+      { x: 22 * TILE, y: groundY - 4.7 * TILE, type: "heart" }, // on the high stone platform
+    ].forEach(spec => {
+      const c = this.add.container(spec.x, spec.y).setDepth(50);
+      const glow = this.add.circle(0, 0, 16, 0xFF6080, 0.3);
+      const heart = this.add.text(0, 0, "❤️", { fontSize: 20 }).setOrigin(0.5);
+      c.add([glow, heart]);
+      this.tweens.add({ targets: c, y: spec.y - 6, duration: 800, yoyo: true, repeat: -1, ease: "Sine.easeInOut" });
+      this.tweens.add({ targets: glow, scale: { from: 0.9, to: 1.3 }, alpha: { from: 0.2, to: 0.5 }, duration: 1200, yoyo: true, repeat: -1 });
+      c.kind = "heart";
+      c.collected = false;
+      this.pickups.push(c);
+    });
+
+    // Coins scattered along the journey
+    [
+      { x: 6 * TILE, y: groundY - 1.5 * TILE },
+      { x: 11 * TILE, y: groundY - 0.5 * TILE },
+      { x: 17 * TILE, y: groundY - 4 * TILE }, // on a stone platform
+      { x: 19 * TILE, y: groundY - 0.5 * TILE },
+      { x: 24 * TILE, y: groundY - 0.5 * TILE },
+    ].forEach(spec => {
+      const c = this.add.container(spec.x, spec.y).setDepth(50);
+      const coin = this.add.circle(0, 0, 9, 0xFFE060).setStrokeStyle(2, 0x804020);
+      const star = this.add.text(0, 0, "★", { fontSize: 8, color: "#FFFFFF" }).setOrigin(0.5);
+      c.add([coin, star]);
+      this.tweens.add({ targets: c, y: spec.y - 4, duration: 700, yoyo: true, repeat: -1, ease: "Sine.easeInOut" });
+      this.tweens.add({ targets: coin, scaleX: { from: 1, to: 0.4 }, duration: 600, yoyo: true, repeat: -1, ease: "Sine.easeInOut" });
+      c.kind = "coin";
+      c.collected = false;
+      this.pickups.push(c);
+    });
+
+    this.coinsCollected = 0;
+  }
+
+
+  // ─── STEVE ───
+  createSteve() {
+    const sx = 2 * TILE, sy = this.groundY - 40;
+    this.steve = this.add.container(sx, sy).setDepth(60);
+
+    // Head
+    const head = this.add.rectangle(0, -36, 30, 30, 0xE8B080).setStrokeStyle(2, 0x602010);
+    const hair = this.add.rectangle(0, -46, 30, 12, 0x4A2A10).setStrokeStyle(2, 0x301808);
+    const eyeWL = this.add.rectangle(-7, -38, 6, 6, 0xFFFFFF).setStrokeStyle(1, 0x000000);
+    const eyeWR = this.add.rectangle(7, -38, 6, 6, 0xFFFFFF).setStrokeStyle(1, 0x000000);
+    const eyePL = this.add.rectangle(-7, -38, 3, 4, 0x305080);
+    const eyePR = this.add.rectangle(7, -38, 3, 4, 0x305080);
+    const mouth = this.add.rectangle(0, -28, 8, 1.5, 0x602010);
+    const torso = this.add.rectangle(0, -10, 30, 28, 0x4DA8B0).setStrokeStyle(2, 0x205860);
+    const armL = this.add.rectangle(-19, -10, 8, 28, 0x4DA8B0).setStrokeStyle(2, 0x205860);
+    this.armR = this.add.rectangle(19, -10, 8, 28, 0x4DA8B0).setStrokeStyle(2, 0x205860);
+    const legL = this.add.rectangle(-8, 14, 14, 18, 0x4040A0).setStrokeStyle(2, 0x202060);
+    const legR = this.add.rectangle(8, 14, 14, 18, 0x4040A0).setStrokeStyle(2, 0x202060);
+    // Weapon in right hand — built dynamically per weapon type.
+    // Default starts with Axe.
+    this.currentWeaponIdx = 0;
+    this.weaponContainer = this.add.container(28, -10);
+    this.steve.add([armL, this.armR, legL, legR, torso, head, hair, eyeWL, eyeWR, eyePL, eyePR, mouth, this.weaponContainer]);
+    this.buildWeaponVisual();
+
+    // Physics
+    this.steveVx = 0;
+    this.steveVy = 0;
+    this.steveOnGround = false;
+    this.steveFacing = 1;
+    this.steveHitW = 28;
+    this.steveHitH = 64;
+    this.steveJumpsLeft = 2; // double jump!
+    this.steveAttackUntil = 0; // timestamp
+    this.steveAttackCooldownUntil = 0;
+    this.steveHearts = 8;
+    this.steveMaxHearts = 8;
+  }
+
+  // Build the visual for whichever weapon Steve is currently holding.
+  // Clears the weaponContainer and adds new shapes based on currentWeaponIdx.
+  buildWeaponVisual() {
+    // Clear existing
+    this.weaponContainer.removeAll(true);
+    const w = WEAPONS[this.currentWeaponIdx];
+    if (w.id === "axe") {
+      // Axe: brown handle + silver blade head
+      const handle = this.add.rectangle(0, 4, 3, 22, 0x602010).setStrokeStyle(1, 0x301008);
+      const headBlade = this.add.polygon(0, -10, [-6, -2, 8, -8, 10, 4, -2, 6], 0xC0C0D0).setStrokeStyle(1.5, 0x404050);
+      this.weaponContainer.add([handle, headBlade]);
+    } else if (w.id === "hammer") {
+      // Hammer: brown handle + chunky stone/metal head
+      const handle = this.add.rectangle(0, 4, 4, 22, 0x602010).setStrokeStyle(1, 0x301008);
+      const headBlock = this.add.rectangle(0, -10, 16, 12, 0x808088).setStrokeStyle(2, 0x303038);
+      const headEdge = this.add.rectangle(7, -10, 3, 12, 0x404048);
+      this.weaponContainer.add([handle, headBlock, headEdge]);
+    } else if (w.id === "bow") {
+      // Bow: curved limbs + bowstring
+      const upperLimb = this.add.arc(0, -8, 14, -90, 30, false, 0x000000, 0).setStrokeStyle(2.5, 0x804020);
+      const lowerLimb = this.add.arc(0, 8, 14, 30, 90, false, 0x000000, 0).setStrokeStyle(2.5, 0x804020);
+      const string = this.add.rectangle(2, 0, 1, 28, 0xFFFFFF, 0.7);
+      const grip = this.add.rectangle(0, 0, 3, 6, 0x401808);
+      this.weaponContainer.add([upperLimb, lowerLimb, string, grip]);
+    }
+  }
+
+  // Cycle to the next weapon — called by the weapon-switch button.
+  cycleWeapon() {
+    this.currentWeaponIdx = (this.currentWeaponIdx + 1) % WEAPONS.length;
+    this.buildWeaponVisual();
+    Audio.swing();
+    // Update the swap button icon
+    if (this.swapBtnIcon) {
+      const w = WEAPONS[this.currentWeaponIdx];
+      this.swapBtnIcon.setText(w.icon);
+    }
+    // Brief popup near Steve
+    const popup = this.add.text(this.steve.x, this.steve.y - 80, WEAPONS[this.currentWeaponIdx].name + "!", {
+      fontFamily: "system-ui", fontSize: 18, fontStyle: "bold", color: "#FFE060", stroke: "#000", strokeThickness: 3,
+    }).setOrigin(0.5).setDepth(800);
+    this.tweens.add({ targets: popup, y: popup.y - 30, alpha: 0, duration: 700, onComplete: () => popup.destroy() });
+  }
+
+  // ─── DRAGON ───
+  createDragon() {
+    const def = this.dragonDef;
+    if (def.biome === "zombie") {
+      this.createZombieKing();
+      return;
+    }
+    // Spawn dragon WAY offscreen to the right, hidden — it'll fly in dramatically when Steve reaches the lair
+    this.dragon = this.add.container(ARENA_PIXEL_W + 200, 120).setDepth(55);
+    this.dragon.setVisible(false); // hidden until arrival
+    // Body
+    const body = this.add.ellipse(0, 0, 100, 50, def.color).setStrokeStyle(3, 0x000000, 0.7);
+    // Belly (lighter)
+    const belly = this.add.ellipse(0, 8, 60, 24, this.lightenColor(def.color)).setAlpha(0.7);
+    // Head
+    const head = this.add.ellipse(56, -8, 50, 36, def.color).setStrokeStyle(3, 0x000000, 0.7);
+    // Snout
+    const snout = this.add.ellipse(78, -2, 30, 18, def.color).setStrokeStyle(2, 0x000000, 0.7);
+    // Eye
+    const eyeW = this.add.circle(64, -14, 6, 0xFFE060).setStrokeStyle(1, 0x000000);
+    const eyeP = this.add.circle(66, -14, 3, 0x000000);
+    // Horn
+    const horn = this.add.triangle(46, -22, 0, 0, 6, -16, 12, 0, 0xFFFFFF, 0.9).setStrokeStyle(1.5, 0x404040);
+    // Wings (animated)
+    this.wingL = this.add.triangle(-30, -10, 0, 0, -40, -30, -20, 10, def.color, 0.9).setStrokeStyle(2, 0x000000, 0.6);
+    this.wingR = this.add.triangle(-30, -10, 0, 0, -40, -30, -20, 10, def.color, 0.9).setStrokeStyle(2, 0x000000, 0.6);
+    // Tail
+    const tail = this.add.triangle(-50, 10, 0, 0, -40, -10, -40, 10, def.color, 0.9).setStrokeStyle(2, 0x000000, 0.7);
+    // Glow indicator (used during charge)
+    this.dragonGlow = this.add.circle(78, -2, 30, def.glow, 0).setDepth(56);
+
+    this.dragon.add([this.wingL, this.wingR, tail, body, belly, head, snout, horn, eyeW, eyeP, this.dragonGlow]);
+
+    // Wing flap
+    this.tweens.add({ targets: [this.wingL], scaleY: { from: 1, to: 0.5 }, y: { from: -10, to: -16 }, duration: 250, yoyo: true, repeat: -1, ease: "Sine.easeInOut" });
+    this.tweens.add({ targets: [this.wingR], scaleY: { from: 0.5, to: 1 }, y: { from: -16, to: -10 }, duration: 250, yoyo: true, repeat: -1, ease: "Sine.easeInOut" });
+
+    // Dragon state
+    this.dragonHits = 0;
+    this.dragonState = "idle"; // idle until dragonArrival fires
+    this.dragonFacing = -1;
+    this.dragonInvulnUntil = 0;
+    this.dragonTargetX = ARENA_PIXEL_W * 0.85;
+    this.dragonTargetY = 140;
+    this.dragonArrived = false; // flips true when Steve crosses the trigger
+
+    // Flip dragon to face left
+    this.dragon.setScale(-1, 1);
+  }
+
+  // ZOMBIE KING — appears after the player kills enough regular zombies.
+  // Spawned offscreen-right; walks toward Steve; takes 16 hits.
+  createZombieKing() {
+    const def = this.dragonDef;
+    // Hidden until summoned
+    this.dragon = this.add.container(ARENA_PIXEL_W + 200, this.groundY - 50).setDepth(55);
+    this.dragon.setVisible(false);
+    // Body — sickly green torso
+    const torso = this.add.rectangle(0, -10, 60, 60, 0x607048).setStrokeStyle(3, 0x202810);
+    // Tattered shirt overlay
+    const shirt = this.add.rectangle(0, 0, 56, 36, 0x483820).setStrokeStyle(2, 0x201810);
+    // Head — bigger and skull-like
+    const head = this.add.rectangle(0, -52, 50, 46, 0x90A878).setStrokeStyle(3, 0x303820);
+    // Eye sockets — glowing red
+    const eyeL = this.add.circle(-12, -54, 5, 0xFF2020).setStrokeStyle(1, 0x000000);
+    const eyeR = this.add.circle(12, -54, 5, 0xFF2020).setStrokeStyle(1, 0x000000);
+    // Mouth — jagged teeth
+    const mouth = this.add.rectangle(0, -42, 26, 6, 0x000000);
+    this.add.rectangle(0, -42, 22, 2, 0xFFFFFF).setDepth(56);
+    // Crown — simple gold zigzag
+    const crown = this.add.triangle(0, -82, 0, 0, -16, 12, 16, 12, 0xFFE060).setStrokeStyle(2, 0x804020);
+    const crown2 = this.add.triangle(-10, -82, 0, 0, -4, 8, 4, 8, 0xFFE060);
+    const crown3 = this.add.triangle(10, -82, 0, 0, -4, 8, 4, 8, 0xFFE060);
+    // Arms
+    const armL = this.add.rectangle(-36, -10, 12, 50, 0x607048).setStrokeStyle(2, 0x202810);
+    const armR = this.add.rectangle(36, -10, 12, 50, 0x607048).setStrokeStyle(2, 0x202810);
+    // Shovel weapon (in right hand)
+    const shovelHandle = this.add.rectangle(46, 4, 4, 50, 0x6A4030).setStrokeStyle(1, 0x301808);
+    const shovelBlade = this.add.rectangle(46, 30, 18, 14, 0x808890).setStrokeStyle(2, 0x303838);
+    // Legs
+    const legL = this.add.rectangle(-14, 30, 16, 36, 0x382A18).setStrokeStyle(2, 0x180A04);
+    const legR = this.add.rectangle(14, 30, 16, 36, 0x382A18).setStrokeStyle(2, 0x180A04);
+    // Glow placeholder (so dragonGlow refs don't crash)
+    this.dragonGlow = this.add.circle(0, -50, 1, 0xFFFFFF, 0).setDepth(56);
+
+    this.dragon.add([legL, legR, torso, shirt, armL, armR, shovelHandle, shovelBlade, head, eyeL, eyeR, mouth, crown, crown2, crown3, this.dragonGlow]);
+    this.wingL = null; this.wingR = null;
+
+    // King state
+    this.dragonHits = 0;
+    this.dragonState = "idle";
+    this.dragonFacing = -1;
+    this.dragonInvulnUntil = 0;
+    this.dragonTargetX = ARENA_PIXEL_W * 0.85;
+    this.dragonTargetY = this.groundY - 50;
+    this.dragonArrived = false;
+    this.dragon.setScale(-1, 1);
+  }
+
+  // Dragon arrives dramatically when Steve reaches the lair zone
+  dragonArrival() {
+    if (this.dragonArrived) return;
+    this.dragonArrived = true;
+    this.dragon.setVisible(true);
+    this.dragon.x = ARENA_PIXEL_W + 100; // start from offscreen right
+    this.dragon.y = 80; // high up
+
+    // Big roar for arrival
+    Audio.roar();
+    this.cameras.main.shake(400, 0.012);
+
+    // Reveal the dragon HP bar
+    if (this.hpBarBg) { this.hpBarBg.setVisible(true); this.hpBarFull.setVisible(true); this.hpBarLabel.setVisible(true); }
+    // Update top bar title to show the dragon's name
+    if (this.titleBotText) this.titleBotText.setText(this.dragonDef.name.toUpperCase());
+
+    // Banner
+    this.showText(this.W / 2, this.H * 0.35, this.dragonDef.name + " appears!", "#FF8030", 32, 2000);
+
+    // Tween dragon flying in from right side to the lair area
+    this.tweens.add({
+      targets: this.dragon,
+      x: ARENA_PIXEL_W * 0.85,
+      y: 140,
+      duration: 1400,
+      ease: "Quad.easeOut",
+      onComplete: () => {
+        if (this.gameOver) return;
+        // Now begin the AI loop
+        this.dragonStartPatrol();
+      },
+    });
+  }
+
+  lightenColor(hex) {
+    const r = ((hex >> 16) & 0xff);
+    const g = ((hex >> 8) & 0xff);
+    const b = (hex & 0xff);
+    return ((Math.min(255, r + 60)) << 16) | ((Math.min(255, g + 60)) << 8) | Math.min(255, b + 60);
+  }
+
+  // ─── DRAGON AI STATE MACHINE ───
+  dragonStartPatrol() {
+    if (this.gameOver) return;
+    this.dragonState = "patrol";
+    // Pick a new target position high in the sky
+    this.dragonTargetX = Phaser.Math.Between(2 * TILE, ARENA_PIXEL_W - 2 * TILE);
+    this.dragonTargetY = Phaser.Math.Between(80, this.groundY - 5 * TILE);
+    // Schedule the next attack
+    this.time.delayedCall(2200 + Math.random() * 1000, () => this.dragonStartCharge());
+  }
+
+  dragonStartCharge() {
+    if (this.gameOver || this.dragonState === "dead" || this.dragonState === "hit") return;
+    this.dragonState = "charging";
+    Audio.roar();
+    // Drop down to attack position (lower altitude, near steve x)
+    this.dragonTargetX = Phaser.Math.Clamp(this.steve.x + (Math.random() - 0.5) * 100, 2 * TILE, ARENA_PIXEL_W - 2 * TILE);
+    this.dragonTargetY = this.groundY - 3 * TILE - Math.random() * TILE;
+    // Glow grows during charge
+    this.tweens.add({ targets: this.dragonGlow, alpha: 0.8, scale: 1.6, duration: this.dragonDef.attackTime, ease: "Quad.easeIn" });
+    // After charge time, fire breath
+    this.time.delayedCall(this.dragonDef.attackTime, () => this.dragonAttack());
+  }
+
+  dragonAttack() {
+    if (this.gameOver || this.dragonState === "dead" || this.dragonState === "hit") return;
+    this.dragonState = "attacking";
+    const isIce = this.dragonDef.biome === "ice";
+    Audio.fire();
+    const startX = this.dragon.x + 78 * this.dragon.scaleX;
+    const startY = this.dragon.y - 2;
+    const targetX = this.steve.x;
+    const targetY = this.steve.y;
+    const angle = Math.atan2(targetY - startY, targetX - startX);
+
+    if (isIce) {
+      // ICE DRAGON: frost breath cone — visual cone of ice particles + freeze if Steve is in it.
+      // Three "frost waves" sweep toward Steve. If Steve is in the cone path AND on the ground, he freezes.
+      const dx = targetX - startX;
+      const inFrontOfDragon = (dx * this.dragon.scaleX) > 0; // breath only goes forward
+      // Visual: cone of pale-blue particles
+      for (let i = 0; i < 14; i++) {
+        this.time.delayedCall(i * 50, () => {
+          if (this.gameOver) return;
+          this.spawnFrostParticle(startX, startY, angle + (Math.random() - 0.5) * 0.4);
+        });
+      }
+      // Check if Steve is within the breath cone — runs once at mid-attack
+      this.time.delayedCall(350, () => {
+        if (this.gameOver || !inFrontOfDragon) return;
+        const dxNow = this.steve.x - this.dragon.x;
+        const dyNow = this.steve.y - this.dragon.y;
+        const dist = Math.sqrt(dxNow * dxNow + dyNow * dyNow);
+        // Within 280px AND within a 35° cone in front of the dragon's facing
+        const dragonForward = this.dragon.scaleX > 0 ? 1 : -1;
+        const angleToSteve = Math.atan2(dyNow, dxNow);
+        const facingAngle = dragonForward > 0 ? 0 : Math.PI;
+        const angleDiff = Math.abs(((angleToSteve - facingAngle + Math.PI) % (2 * Math.PI)) - Math.PI);
+        if (dist < 280 && angleDiff < Math.PI / 5) {
+          this.freezeSteve();
+        }
+      });
+      this.tweens.add({ targets: this.dragonGlow, alpha: 0, scale: 1, duration: 400 });
+      this.time.delayedCall(800, () => this.dragonStartRecover());
+    } else {
+      // FIRE/DEFAULT: stream of fireballs toward Steve.
+      for (let i = 0; i < 8; i++) {
+        this.time.delayedCall(i * 60, () => {
+          if (this.gameOver) return;
+          this.spawnFireball(startX, startY, angle);
+        });
+      }
+      this.tweens.add({ targets: this.dragonGlow, alpha: 0, scale: 1, duration: 400 });
+      this.time.delayedCall(700, () => this.dragonStartRecover());
+    }
+  }
+
+  spawnFrostParticle(x, y, angle) {
+    // Visual frost particle — does NOT damage on collision (the freeze is handled by cone check above)
+    const flake = this.add.circle(x, y, 4 + Math.random() * 3, 0xC0E0FF, 0.85).setStrokeStyle(1, 0xFFFFFF, 0.8).setDepth(70);
+    const speed = 7 + Math.random() * 2;
+    const vx = Math.cos(angle) * speed;
+    const vy = Math.sin(angle) * speed;
+    this.tweens.add({
+      targets: flake,
+      x: flake.x + vx * 30, y: flake.y + vy * 30,
+      alpha: 0, scale: { from: 1.4, to: 0.4 },
+      duration: 800,
+      onComplete: () => flake.destroy(),
+    });
+  }
+
+  spawnFireball(x, y, angle) {
+    const fb = this.add.container(x, y).setDepth(70);
+    const core = this.add.circle(0, 0, 8, this.dragonDef.glow);
+    const glow = this.add.circle(0, 0, 14, this.dragonDef.glow, 0.4);
+    fb.add([glow, core]);
+    fb.fb = true;
+    fb.dx = Math.cos(angle) * 8;
+    fb.dy = Math.sin(angle) * 8;
+    if (!this.fireballs) this.fireballs = [];
+    this.fireballs.push(fb);
+    // Auto-destroy after lifetime
+    this.time.delayedCall(2000, () => {
+      if (fb.scene) {
+        const idx = this.fireballs.indexOf(fb);
+        if (idx >= 0) this.fireballs.splice(idx, 1);
+        fb.destroy();
+      }
+    });
+  }
+
+  dragonStartRecover() {
+    if (this.gameOver || this.dragonState === "dead" || this.dragonState === "hit") return;
+    this.dragonState = "recovering";
+    // Drop to a vulnerable low position
+    this.dragonTargetY = this.groundY - 2.5 * TILE;
+    this.dragonTargetX = this.dragon.x; // hover in place
+    // Eye spirals (visual cue: dazed)
+    this.tweens.add({ targets: this.dragon, angle: { from: -8, to: 8 }, duration: 200, yoyo: true, repeat: 3 });
+    // After recover time, go back to patrol
+    this.time.delayedCall(this.dragonDef.recoverTime, () => {
+      if (this.gameOver || this.dragonState === "dead" || this.dragonState === "hit") return;
+      this.dragon.angle = 0;
+      this.dragonStartPatrol();
+    });
+  }
+
+  dragonHit(damage = 1) {
+    if (this.dragonState === "dead") return;
+    if (this.time.now < this.dragonInvulnUntil) return;
+    this.dragonInvulnUntil = this.time.now + 250;
+    this.dragonHits += damage;
+    Audio.hit();
+
+    // Game-feel: hit-stop, screen shake, flash, knockback, damage number
+    this.hitStopUntil = this.time.now + 80;
+    this.cameras.main.shake(120, 0.012);
+    this.cameras.main.flash(60, 255, 255, 255);
+
+    // Flash dragon white (only for shapes that have setFillStyle, snapshot original colors)
+    const originalTints = this.dragon.list.map(o => (o.fillColor !== undefined ? o.fillColor : null));
+    this.dragon.list.forEach(o => { if (o.setFillStyle && o.fillColor !== undefined) o.setFillStyle(0xFFFFFF, o.fillAlpha !== undefined ? o.fillAlpha : 1); });
+    this.time.delayedCall(80, () => {
+      this.dragon.list.forEach((o, i) => {
+        if (o && o.setFillStyle && originalTints[i] !== null) {
+          o.setFillStyle(originalTints[i], o.fillAlpha !== undefined ? o.fillAlpha : 1);
+        }
+      });
+    });
+
+    // Damage number — bigger if higher damage
+    const dmgFontSize = damage >= 2 ? 40 : 30;
+    const dmgColor = damage >= 2 ? "#FF8030" : "#FFE060";
+    const dmgNum = this.add.text(this.dragon.x, this.dragon.y - 20, "-" + damage, {
+      fontFamily: "system-ui", fontSize: dmgFontSize, fontStyle: "bold", color: dmgColor, stroke: "#000000", strokeThickness: 4,
+    }).setOrigin(0.5).setDepth(100);
+    this.tweens.add({ targets: dmgNum, y: dmgNum.y - 50, alpha: 0, duration: 700, onComplete: () => dmgNum.destroy() });
+
+    // Knockback dragon
+    const knockDir = this.steve.x < this.dragon.x ? 1 : -1;
+    this.tweens.add({ targets: this.dragon, x: this.dragon.x + knockDir * 60, duration: 200, ease: "Quad.easeOut" });
+
+    // Update HP bar
+    this.updateHpBar();
+
+    if (this.dragonHits >= this.dragonDef.hits) {
+      this.dragonDie();
+    } else {
+      // Brief stun then resume
+      this.dragonState = "hit";
+      this.time.delayedCall(400, () => {
+        if (this.gameOver) return;
+        this.dragonStartPatrol();
+      });
+    }
+  }
+
+  dragonDie() {
+    this.dragonState = "dead";
+    this.victory = true;
+    Audio.victory();
+    // Spinning death tween
+    this.tweens.add({
+      targets: this.dragon,
+      angle: 360 * 3,
+      y: this.dragon.y + 100,
+      alpha: 0,
+      duration: 1500,
+      ease: "Quad.easeIn",
+    });
+    // Treasure rains!
+    this.time.delayedCall(800, () => this.spawnTreasureRain());
+    this.time.delayedCall(2200, () => this.showVictoryScreen());
+  }
+
+  spawnTreasureRain() {
+    for (let i = 0; i < 20; i++) {
+      this.time.delayedCall(i * 60, () => {
+        const x = Phaser.Math.Between(this.dragon.x - 100, this.dragon.x + 100);
+        const y = this.dragon.y;
+        const colors = [0xFFE060, 0xFFD040, 0xFFA040];
+        const coin = this.add.circle(x, y, 8, colors[i % colors.length]).setStrokeStyle(2, 0x804020).setDepth(80);
+        const coinShine = this.add.text(x, y, "★", { fontSize: 8, color: "#FFFFFF" }).setOrigin(0.5).setDepth(81);
+        this.tweens.add({
+          targets: [coin, coinShine],
+          y: this.groundY - 16,
+          x: x + (Math.random() - 0.5) * 80,
+          duration: 1200 + Math.random() * 400,
+          ease: "Bounce.easeOut",
+        });
+      });
+    }
+  }
+
+  showVictoryScreen() {
+    const W = this.W, H = this.H;
+    // Disable in-game action buttons so they don't intercept taps on victory buttons
+    try {
+      this.attackBtn?.disableInteractive();
+      this.jumpBtn?.disableInteractive();
+      this.swapBtn?.disableInteractive();
+    } catch {}
+    // Block input on rest of game
+    const overlay = this.add.rectangle(W / 2, H / 2, W, H, 0x000000, 0.85).setDepth(960).setScrollFactor(0).setInteractive();
+    overlay.on("pointerdown", (p, x, y, e) => { if (e && e.stopPropagation) e.stopPropagation(); });
+
+    // Card visuals — non-interactive
+    const card = this.add.container(W / 2, H / 2).setDepth(961).setScrollFactor(0);
+    const cardBg = this.add.rectangle(0, 0, Math.min(W - 32, 360), 300, 0x301010).setStrokeStyle(4, 0xFFE060);
+    const trophy = this.add.text(0, -100, "🏆", { fontSize: 60 }).setOrigin(0.5);
+    const title = this.add.text(0, -38, "VICTORY!", {
+      fontFamily: "system-ui", fontSize: 32, fontStyle: "bold", color: "#FFE060", stroke: "#000", strokeThickness: 4,
+    }).setOrigin(0.5);
+    const sub = this.add.text(0, 4, `${this.dragonDef.name} defeated!`, {
+      fontFamily: "system-ui", fontSize: 16, color: "#FFFFFF",
+    }).setOrigin(0.5);
+    card.add([cardBg, trophy, title, sub]);
+
+    // Track interactive elements so we can clean them up before transitioning
+    const interactiveEls = [overlay];
+
+    if (STATE.level < DRAGONS.length) {
+      // Unlock next level
+      STATE.highestLevel = Math.max(STATE.highestLevel, STATE.level + 1);
+      saveGame();
+      const nextDef = DRAGONS[STATE.level];
+      const unlock = this.add.text(0, 36, `Next: ${nextDef.name}`, {
+        fontFamily: "system-ui", fontSize: 14, color: "#A8D0FF",
+      }).setOrigin(0.5);
+      card.add([unlock]);
+
+      // INTERACTIVE BUTTONS — created in WORLD SPACE so Phaser's input system tracks
+      // the correct hit area. Putting interactive elements inside containers causes
+      // Phaser's input plugin to track the wrong screen coordinates on iOS Safari.
+      const btnX = W / 2;
+      const btnY = H / 2 + 80;
+      const nextBtn = this.add.rectangle(btnX, btnY, 220, 50, 0x5DBE9A).setStrokeStyle(3, 0x3E8E6C).setDepth(962).setScrollFactor(0).setInteractive({ useHandCursor: true });
+      const nextTxt = this.add.text(btnX, btnY, "▶ Next Battle", { fontFamily: "system-ui", fontSize: 17, fontStyle: "bold", color: "#FFFFFF" }).setOrigin(0.5).setDepth(963).setScrollFactor(0);
+      const replay = this.add.text(btnX, btnY + 42, "↻ Replay this level", { fontFamily: "system-ui", fontSize: 12, color: "#A8D0FF" }).setOrigin(0.5).setDepth(963).setScrollFactor(0).setInteractive({ useHandCursor: true });
+      interactiveEls.push(nextBtn, replay);
+
+      nextBtn.on("pointerdown", (p, x, y, e) => {
+        if (e && e.stopPropagation) e.stopPropagation();
+        Audio.click();
+        STATE.level++;
+        saveGame();
+        // Disable buttons immediately to prevent double-tap
+        interactiveEls.forEach(el => { try { el.disableInteractive(); } catch {} });
+        this.scene.restart();
+      });
+      replay.on("pointerdown", (p, x, y, e) => {
+        if (e && e.stopPropagation) e.stopPropagation();
+        Audio.click();
+        interactiveEls.forEach(el => { try { el.disableInteractive(); } catch {} });
+        this.scene.restart();
+      });
+    } else {
+      // All dragons defeated!
+      const allDone = this.add.text(0, 36, "🌟 You beat all the dragons! 🌟", {
+        fontFamily: "system-ui", fontSize: 14, fontStyle: "bold", color: "#FFE060",
+      }).setOrigin(0.5);
+      card.add([allDone]);
+
+      const btnX = W / 2;
+      const btnY = H / 2 + 88;
+      const restart = this.add.rectangle(btnX, btnY, 220, 50, 0xFF8030).setStrokeStyle(3, 0x804020).setDepth(962).setScrollFactor(0).setInteractive({ useHandCursor: true });
+      const restartTxt = this.add.text(btnX, btnY, "↻ Play again", { fontFamily: "system-ui", fontSize: 17, fontStyle: "bold", color: "#FFFFFF" }).setOrigin(0.5).setDepth(963).setScrollFactor(0);
+      interactiveEls.push(restart);
+
+      restart.on("pointerdown", (p, x, y, e) => {
+        if (e && e.stopPropagation) e.stopPropagation();
+        Audio.click();
+        STATE.level = 1;
+        saveGame();
+        interactiveEls.forEach(el => { try { el.disableInteractive(); } catch {} });
+        this.scene.restart();
+      });
+    }
+  }
+
+  // ─── HUD ───
+  drawHUD() {
+    const W = this.W;
+    // Top bar
+    this.add.rectangle(0, 0, W, 60, 0x000000, 0.7).setOrigin(0, 0).setDepth(800).setScrollFactor(0);
+
+    // Title — neutral until dragon arrives, then reveals dragon name.
+    // Banner subtitle hints at the biome so the player sees they're somewhere new.
+    const biomeIntro = {
+      ice: "FROZEN NORTH",
+      lava: "EXPLORE THE WORLD",
+      zombie: "🧟 GRAVEYARD 🧟",
+      void: "SHADOW REALM",
+      throne: "DRAGON THRONE",
+    };
+    const introText = biomeIntro[this.dragonDef.biome] || "EXPLORE THE WORLD";
+    this.titleTopText = this.add.text(W / 2, 20, `LEVEL ${this.dragonDef.id}`, {
+      fontFamily: "system-ui", fontSize: 13, fontStyle: "bold", color: "#FFE060", letterSpacing: 2,
+    }).setOrigin(0.5).setDepth(801).setScrollFactor(0);
+    this.titleBotText = this.add.text(W / 2, 40, introText, {
+      fontFamily: "system-ui", fontSize: 16, fontStyle: "bold", color: "#FFFFFF", letterSpacing: 2,
+    }).setOrigin(0.5).setDepth(801).setScrollFactor(0);
+
+    // Hearts (top left) — 8 hearts now, slightly smaller spacing
+    this.heartIcons = [];
+    for (let i = 0; i < 8; i++) {
+      const h = this.add.text(18 + i * 22, 30, "❤️", { fontSize: 18 }).setOrigin(0.5).setDepth(801).setScrollFactor(0);
+      this.heartIcons.push(h);
+    }
+
+    // Dragon HP bar (top right) — hidden until dragon arrives
+    const hpBarX = W - 160;
+    const hpBarY = 30;
+    const hpBarW = 140;
+    const hpBarH = 14;
+    this.hpBarBg = this.add.rectangle(hpBarX + hpBarW / 2, hpBarY, hpBarW + 4, hpBarH + 4, 0x000000, 0.8).setStrokeStyle(2, 0xFFFFFF, 0.6).setDepth(801).setScrollFactor(0);
+    this.hpBarFull = this.add.rectangle(hpBarX + 2, hpBarY, hpBarW - 2, hpBarH - 2, 0xFF4040, 1).setOrigin(0, 0.5).setDepth(802).setScrollFactor(0);
+    this.hpBarLabel = this.add.text(hpBarX + hpBarW / 2, hpBarY - 14, "DRAGON", {
+      fontFamily: "system-ui", fontSize: 9, fontStyle: "bold", color: "#FF8080", letterSpacing: 1,
+    }).setOrigin(0.5).setDepth(803).setScrollFactor(0);
+    this.hpBarBg.setVisible(false);
+    this.hpBarFull.setVisible(false);
+    this.hpBarLabel.setVisible(false);
+
+    // Coin counter (just below hearts)
+    this.coinsLabel = this.add.text(18, 50, `★ ${this.coinsCollected || 0}`, {
+      fontFamily: "system-ui", fontSize: 14, fontStyle: "bold", color: "#FFE060",
+    }).setOrigin(0, 0.5).setDepth(801).setScrollFactor(0);
+
+    this.updateHearts();
+    this.updateHpBar();
+  }
+
+  updateHearts() {
+    if (!this.heartIcons) return;
+    this.heartIcons.forEach((h, i) => {
+      h.setText(i < this.steveHearts ? "❤️" : "🤍");
+      h.setAlpha(i < this.steveHearts ? 1 : 0.3);
+    });
+  }
+
+  updateHpBar() {
+    if (!this.hpBarFull) return;
+    const ratio = 1 - (this.dragonHits / this.dragonDef.hits);
+    const newW = (140 - 2) * Math.max(0, ratio);
+    this.tweens.add({ targets: this.hpBarFull, displayWidth: newW, duration: 200 });
+  }
+
+  // ─── ACTION BUTTONS ───
+  drawActionButtons() {
+    // Initial draw
+    this.layoutActionButtons();
+
+    // Reposition on screen resize (e.g. iPhone Safari URL bar collapsing/expanding shrinks/grows the viewport)
+    this._onResize = (gs) => {
+      this.W = gs.width;
+      this.H = gs.height;
+      this.layoutActionButtons();
+    };
+    this.scale.on("resize", this._onResize);
+    // Clean up the listener when scene shuts down — otherwise listeners accumulate across restarts
+    this.events.once("shutdown", () => {
+      if (this._onResize) this.scale.off("resize", this._onResize);
+    });
+  }
+
+  layoutActionButtons() {
+    const W = this.W, H = this.H;
+    // Compute target Y positions — anchored to bottom of viewport
+    const rightX = W - 56;
+    const fightY = H - 150;
+    const jumpY = H - 250;
+    const swapY = H - 340;
+
+    // After scene.restart(), `this.attackBtn` may still REFERENCE a destroyed button object.
+    // Phaser game objects set .active = false when destroyed. Truthy check alone isn't enough —
+    // we must check that the button is also still active (not destroyed).
+    const buttonsLive = this.attackBtn && this.attackBtn.active;
+
+    if (buttonsLive) {
+      this.attackBtn.setPosition(rightX, fightY);
+      if (this.attackIcon) this.attackIcon.setPosition(rightX, fightY - 5);
+      if (this.attackLabel) this.attackLabel.setPosition(rightX, fightY + 17);
+      this.jumpBtn.setPosition(rightX, jumpY);
+      if (this.jumpIcon) this.jumpIcon.setPosition(rightX, jumpY - 4);
+      if (this.jumpLabel) this.jumpLabel.setPosition(rightX, jumpY + 14);
+      if (this.swapBtn) {
+        this.swapBtn.setPosition(rightX, swapY);
+        if (this.swapBtnIcon) this.swapBtnIcon.setPosition(rightX, swapY - 3);
+        if (this.swapLabel) this.swapLabel.setPosition(rightX, swapY + 16);
+      }
+      return;
+    }
+
+    // First-time creation OR fresh creation after scene restart — clear stale refs first
+    this.attackBtn = null;
+    this.attackIcon = null;
+    this.attackLabel = null;
+    this.jumpBtn = null;
+    this.jumpIcon = null;
+    this.jumpLabel = null;
+    this.swapBtn = null;
+    this.swapBtnIcon = null;
+    this.swapLabel = null;
+
+    // First-time creation — buttons are slightly translucent so Steve remains visible if he overlaps them
+    this.attackBtn = this.add.circle(rightX, fightY, 42, 0xFF4040, 0.85).setStrokeStyle(4, 0xFFE060, 1).setDepth(820).setInteractive({ useHandCursor: true }).setScrollFactor(0);
+    this.attackIcon = this.add.text(rightX, fightY - 5, "⚔️", { fontSize: 22 }).setOrigin(0.5).setDepth(821).setScrollFactor(0);
+    this.attackLabel = this.add.text(rightX, fightY + 17, "FIGHT", {
+      fontFamily: "system-ui", fontSize: 11, fontStyle: "bold", color: "#FFFFFF",
+    }).setOrigin(0.5).setDepth(821).setScrollFactor(0);
+    this.attackBtn.on("pointerdown", (p, lx, ly, e) => {
+      if (e && e.stopPropagation) e.stopPropagation();
+      this.tryAttack();
+    });
+
+    // Jump button — BLUE
+    this.jumpBtn = this.add.circle(rightX, jumpY, 36, 0x80E5FF, 0.82).setStrokeStyle(3, 0xFFFFFF, 0.85).setDepth(820).setInteractive({ useHandCursor: true }).setScrollFactor(0);
+    this.jumpIcon = this.add.text(rightX, jumpY - 4, "⬆️", { fontSize: 18 }).setOrigin(0.5).setDepth(821).setScrollFactor(0);
+    this.jumpLabel = this.add.text(rightX, jumpY + 14, "JUMP", {
+      fontFamily: "system-ui", fontSize: 11, fontStyle: "bold", color: "#1A2543",
+    }).setOrigin(0.5).setDepth(821).setScrollFactor(0);
+    this.jumpBtn.on("pointerdown", (p, lx, ly, e) => {
+      if (e && e.stopPropagation) e.stopPropagation();
+      this.tryJump();
+    });
+
+    // Weapon swap button — YELLOW, shows current weapon icon, tap to cycle
+    this.swapBtn = this.add.circle(rightX, swapY, 32, 0xFFE060, 0.85).setStrokeStyle(3, 0x804020, 0.85).setDepth(820).setInteractive({ useHandCursor: true }).setScrollFactor(0);
+    this.swapBtnIcon = this.add.text(rightX, swapY - 3, WEAPONS[this.currentWeaponIdx].icon, { fontSize: 20 }).setOrigin(0.5).setDepth(821).setScrollFactor(0);
+    this.swapLabel = this.add.text(rightX, swapY + 16, "SWAP", {
+      fontFamily: "system-ui", fontSize: 10, fontStyle: "bold", color: "#402010",
+    }).setOrigin(0.5).setDepth(821).setScrollFactor(0);
+    this.swapBtn.on("pointerdown", (p, lx, ly, e) => {
+      if (e && e.stopPropagation) e.stopPropagation();
+      this.cycleWeapon();
+    });
+  }
+
+  // ─── STEVE ACTIONS ───
+  tryJump() {
+    if (this.gameOver || this.steveFrozen) return;
+    if (this.steveJumpsLeft > 0) {
+      this.steveVy = -13;
+      this.steveJumpsLeft--;
+      this.steveOnGround = false;
+      Audio.jump();
+    }
+  }
+
+  tryAttack() {
+    if (this.gameOver || this.steveFrozen) return;
+    if (this.time.now < this.steveAttackCooldownUntil) return;
+    const w = WEAPONS[this.currentWeaponIdx];
+    this.steveAttackUntil = this.time.now + w.swingDur;
+    this.steveAttackCooldownUntil = this.time.now + w.cooldown;
+    Audio.swing();
+
+    // Visual: weapon swings forward in an arc (works for axe + hammer; bow does its own thing)
+    if (w.id === "bow") {
+      // Bow: pull-back animation — weapon scales up briefly, then fires arrow projectile
+      this.tweens.add({
+        targets: this.weaponContainer,
+        scaleX: { from: 1, to: 1.3 }, scaleY: { from: 1, to: 1.3 },
+        duration: 80, yoyo: true,
+      });
+      this.fireArrow();
+    } else if (w.id === "hammer") {
+      // Hammer: heavy overhead slam — slower, bigger arc, slight Steve dip
+      this.weaponContainer.angle = -90 * this.steveFacing;
+      this.tweens.add({
+        targets: this.weaponContainer,
+        angle: 90 * this.steveFacing,
+        duration: w.swingDur,
+        ease: "Cubic.easeIn",
+        onComplete: () => { this.weaponContainer.angle = 0; }
+      });
+      // Dust burst at impact point
+      const slashX = this.steve.x + 30 * this.steveFacing;
+      const slashY = this.steve.y + 14;
+      const dust = this.add.ellipse(slashX, slashY, 30, 8, 0xC0A080, 0.7).setDepth(70);
+      this.tweens.add({ targets: dust, scaleX: 2.5, alpha: 0, duration: 350, onComplete: () => dust.destroy() });
+      this.checkMeleeHit(w);
+    } else {
+      // Axe (default): quick chop arc
+      this.weaponContainer.angle = -45 * this.steveFacing;
+      this.tweens.add({
+        targets: this.weaponContainer,
+        angle: 90 * this.steveFacing,
+        duration: w.swingDur,
+        ease: "Quad.easeOut",
+        onComplete: () => { this.weaponContainer.angle = 0; }
+      });
+      // Slash effect
+      const slashX = this.steve.x + 36 * this.steveFacing;
+      const slashY = this.steve.y - 10;
+      const slash = this.add.arc(slashX, slashY, 30, -60, 60, false, 0xFFFFFF, 0.7).setDepth(70);
+      slash.setStrokeStyle(3, 0xFFE060);
+      this.tweens.add({ targets: slash, scale: 1.5, alpha: 0, duration: 200, onComplete: () => slash.destroy() });
+      this.checkMeleeHit(w);
+    }
+  }
+
+  // Melee hit check — used by axe + hammer
+  checkMeleeHit(weapon) {
+    // Hit any zombies in range first (zombie biome)
+    if (this.dragonDef.biome === "zombie") {
+      this.checkZombieMeleeHit(weapon);
+    }
+    const dx = Math.abs(this.dragon.x - this.steve.x);
+    const dy = Math.abs(this.dragon.y - this.steve.y);
+    const dragonInRange = dx < weapon.range && dy < 90;
+    const dragonVulnerable = this.dragonState === "recovering" || this.dragonState === "patrol" || this.dragonState === "charging" || this.dragonState === "attacking";
+    if (dragonInRange && dragonVulnerable) {
+      this.dragonHit(weapon.damage);
+    }
+  }
+
+  // Bow attack — fires an arrow projectile that travels horizontally
+  fireArrow() {
+    const startX = this.steve.x + 28 * this.steveFacing;
+    const startY = this.steve.y - 10;
+    const arrow = this.add.container(startX, startY).setDepth(70);
+    const shaft = this.add.rectangle(0, 0, 24, 2, 0xC0A080).setStrokeStyle(1, 0x402010);
+    const tip = this.add.polygon(12 * this.steveFacing, 0, [0, 0, -6 * this.steveFacing, -3, -6 * this.steveFacing, 3], 0x808088).setStrokeStyle(1, 0x202028);
+    const fletch = this.add.polygon(-10 * this.steveFacing, 0, [0, 0, 5 * this.steveFacing, -4, 5 * this.steveFacing, 4], 0xFF8040);
+    arrow.add([shaft, tip, fletch]);
+    arrow.vx = 14 * this.steveFacing;
+    arrow.weaponDamage = WEAPONS[this.currentWeaponIdx].damage;
+    arrow.lifeMs = 1500;
+    if (!this.arrows) this.arrows = [];
+    this.arrows.push(arrow);
+  }
+
+  // ─── COLLISIONS ───
+  isSolidAt(tileX, tileY) {
+    if (tileX < 0 || tileX >= ARENA_W) return true;
+    if (tileY >= ARENA_H - 4) return true; // ground level
+    // Platforms — check pixel positions
+    const px = tileX * TILE + TILE / 2;
+    const py = tileY * TILE + TILE / 2;
+    for (const p of this.platforms) {
+      if (px >= p.x && px < p.x + p.w && py >= p.y && py < p.y + TILE) return true;
+    }
+    return false;
+  }
+
+  // ─── STEVE HURT ───
+  hurtSteve(amount = 1) {
+    if (this.steveInvincible || this.gameOver) return;
+    this.steveHearts -= amount;
+    Audio.hurt();
+    this.cameras.main.shake(180, 0.018);
+    this.cameras.main.flash(120, 255, 60, 60);
+    this.steveInvincible = true;
+    // Knockback
+    const knockDir = this.dragon.x < this.steve.x ? 1 : -1;
+    this.steveVx = knockDir * 8;
+    this.steveVy = -6;
+    this.steveOnGround = false;
+    // Flash steve
+    const flashTween = this.tweens.add({
+      targets: this.steve, alpha: { from: 0.3, to: 1 }, duration: 150, repeat: 6, yoyo: true,
+    });
+    this.time.delayedCall(1200, () => {
+      this.steveInvincible = false;
+      this.steve.setAlpha(1);
+      flashTween.stop();
+    });
+    this.updateHearts();
+    if (this.steveHearts <= 0) this.steveDie();
+  }
+
+  steveDie() {
+    this.gameOver = true;
+    Audio.defeat();
+    this.tweens.add({ targets: this.steve, angle: 90, alpha: 0.3, duration: 800 });
+    this.time.delayedCall(1500, () => this.showDefeatScreen());
+  }
+
+  showDefeatScreen() {
+    const W = this.W, H = this.H;
+    // CRITICAL: disable the in-game action buttons so they can't intercept taps
+    // when the kid tries to tap "Try Again". Without this, FIGHT/JUMP/SWAP can swallow clicks.
+    try {
+      this.attackBtn?.disableInteractive();
+      this.jumpBtn?.disableInteractive();
+      this.swapBtn?.disableInteractive();
+    } catch {}
+
+    // Restart helper — used by both the button AND the overlay (so any tap restarts)
+    let restarted = false;
+    const doRestart = () => {
+      if (restarted) return;
+      restarted = true;
+      Audio.click();
+      this.scene.restart();
+    };
+
+    // Full-screen overlay — TAPPING ANYWHERE on it also restarts as a fallback
+    const overlay = this.add.rectangle(W / 2, H / 2, W, H, 0x000000, 0.85).setDepth(960).setScrollFactor(0).setInteractive();
+    overlay.on("pointerdown", (p, x, y, e) => {
+      if (e && e.stopPropagation) e.stopPropagation();
+      doRestart();
+    });
+
+    const card = this.add.container(W / 2, H / 2).setDepth(961).setScrollFactor(0);
+    const cardBg = this.add.rectangle(0, 0, Math.min(W - 32, 340), 260, 0x301010).setStrokeStyle(4, 0xFF4060);
+    const skull = this.add.text(0, -86, "💀", { fontSize: 50 }).setOrigin(0.5);
+    const title = this.add.text(0, -32, "DEFEATED!", {
+      fontFamily: "system-ui", fontSize: 28, fontStyle: "bold", color: "#FF6080", stroke: "#000", strokeThickness: 4,
+    }).setOrigin(0.5);
+    const sub = this.add.text(0, 4, "The dragon was too strong...", {
+      fontFamily: "system-ui", fontSize: 13, color: "#FFFFFF",
+    }).setOrigin(0.5);
+    card.add([cardBg, skull, title, sub]);
+
+    // Big Try Again button — generous hit area, in WORLD SPACE (not container) so hit-test tracks correctly
+    const btnX = W / 2;
+    const btnY = H / 2 + 70;
+    const tryAgain = this.add.rectangle(btnX, btnY, 240, 60, 0x5DBE9A).setStrokeStyle(3, 0x3E8E6C).setDepth(962).setScrollFactor(0).setInteractive({ useHandCursor: true });
+    const tryAgainTxt = this.add.text(btnX, btnY, "🔄 Try Again", { fontFamily: "system-ui", fontSize: 18, fontStyle: "bold", color: "#FFFFFF" }).setOrigin(0.5).setDepth(963).setScrollFactor(0);
+    tryAgain.on("pointerdown", (p, x, y, e) => {
+      if (e && e.stopPropagation) e.stopPropagation();
+      doRestart();
+    });
+
+    // Small hint text below
+    const hint = this.add.text(btnX, btnY + 50, "(or tap anywhere)", {
+      fontFamily: "system-ui", fontSize: 11, color: "#A0A0A8",
+    }).setOrigin(0.5).setDepth(963).setScrollFactor(0);
+  }
+
+  showText(x, y, text, color, size, dur) {
+    const t = this.add.text(x, y, text, {
+      fontFamily: "system-ui", fontSize: size, fontStyle: "bold", color: color,
+      stroke: "#000", strokeThickness: 4,
+    }).setOrigin(0.5).setDepth(950).setScrollFactor(0).setScale(0);
+    this.tweens.add({ targets: t, scale: 1, duration: 300, ease: "Back.easeOut" });
+    this.time.delayedCall(dur, () => {
+      this.tweens.add({ targets: t, alpha: 0, scale: 1.4, duration: 400, onComplete: () => t.destroy() });
+    });
+  }
+
+  // ─── UPDATE LOOP ───
+  update(time, delta) {
+    if (this.gameOver && !this.victory) return;
+    if (this.time.now < this.hitStopUntil) return; // hit-stop
+
+    this.updateSteve(delta);
+    this.updateDragon(delta);
+    this.updateFireballs(delta);
+    this.updateArrows(delta);
+    // Ice biome mechanics — only run for the Ice Dragon
+    if (this.dragonDef.biome === "ice") this.updateIceBiome(delta);
+    // Zombie biome — wave system
+    if (this.dragonDef.biome === "zombie") this.updateZombieBiome(delta);
+  }
+
+  // ─── ARROW PROJECTILES (bow weapon) ───
+  updateArrows(delta) {
+    if (!this.arrows || this.arrows.length === 0) return;
+    for (let i = this.arrows.length - 1; i >= 0; i--) {
+      const arr = this.arrows[i];
+      arr.x += arr.vx;
+      arr.lifeMs -= delta;
+      // Hit any zombie? (zombie biome)
+      let hitSomething = false;
+      if (this.zombies) {
+        for (const z of this.zombies) {
+          if (z.dead) continue;
+          const zdx = Math.abs(z.obj.x - arr.x);
+          const zdy = Math.abs(z.obj.y - arr.y);
+          if (zdx < 22 && zdy < 30) {
+            this.killZombie(z, arr.weaponDamage || 1);
+            hitSomething = true;
+            break;
+          }
+        }
+      }
+      if (hitSomething) {
+        arr.destroy();
+        this.arrows.splice(i, 1);
+        continue;
+      }
+      // Hit dragon?
+      const dx = Math.abs(this.dragon.x - arr.x);
+      const dy = Math.abs(this.dragon.y - arr.y);
+      if (dx < 60 && dy < 50) {
+        const vulnerable = this.dragonState === "recovering" || this.dragonState === "patrol" || this.dragonState === "charging" || this.dragonState === "attacking";
+        if (vulnerable) {
+          this.dragonHit(arr.weaponDamage || 1);
+          arr.destroy();
+          this.arrows.splice(i, 1);
+          continue;
+        }
+      }
+      if (arr.lifeMs <= 0 || arr.x < -50 || arr.x > ARENA_PIXEL_W + 50) {
+        arr.destroy();
+        this.arrows.splice(i, 1);
+      }
+    }
+  }
+
+  // ─── ICE BIOME — falling snowflakes, icicles, frost effects ───
+  setupIceBiomeEffects() {
+    if (this.dragonDef.biome !== "ice") return;
+    this.snowflakes = [];
+    this.icicles = [];
+    this.iceLastSnowSpawn = 0;
+    this.iceLastIcicleSpawn = 0;
+    this.steveFrozen = false;
+    this.steveFrozenUntil = 0;
+    // Icy ground reduces friction (handled in updateSteve via this.iceFriction flag)
+    this.iceFriction = true;
+  }
+
+  updateIceBiome(delta) {
+    const now = this.time.now;
+    // Constant ambient snow particles drifting down — visual only
+    if (now - this.iceLastSnowSpawn > 120) {
+      this.iceLastSnowSpawn = now;
+      const sx = this.cameras.main.scrollX + Math.random() * this.W;
+      const flake = this.add.circle(sx, -10, 2 + Math.random() * 2, 0xFFFFFF, 0.7).setDepth(15);
+      this.snowflakes.push({ obj: flake, vx: -0.3 + Math.random() * 0.6, vy: 0.8 + Math.random() * 0.7, life: 6000 });
+    }
+    for (let i = this.snowflakes.length - 1; i >= 0; i--) {
+      const s = this.snowflakes[i];
+      s.obj.x += s.vx;
+      s.obj.y += s.vy;
+      s.life -= delta;
+      if (s.life <= 0 || s.obj.y > ARENA_PIXEL_H) {
+        s.obj.destroy();
+        this.snowflakes.splice(i, 1);
+      }
+    }
+    // Falling icicles — periodic environmental hazard, only when dragon has arrived
+    if (this.dragonArrived && now - this.iceLastIcicleSpawn > 3500) {
+      this.iceLastIcicleSpawn = now;
+      this.spawnFallingIcicle();
+    }
+    // Update active icicles
+    for (let i = this.icicles.length - 1; i >= 0; i--) {
+      const ic = this.icicles[i];
+      if (ic.state === "warning") {
+        ic.warnMs -= delta;
+        // Pulse the warning marker
+        ic.marker.alpha = 0.3 + 0.7 * Math.abs(Math.sin(now * 0.01));
+        if (ic.warnMs <= 0) {
+          // Drop the actual icicle
+          ic.marker.destroy();
+          ic.state = "falling";
+          ic.vy = 0;
+        }
+      } else if (ic.state === "falling") {
+        ic.vy += 0.6;
+        ic.obj.y += ic.vy;
+        // Ground impact
+        if (ic.obj.y >= this.groundY - 8) {
+          // Check if Steve was in the impact zone
+          const dx = Math.abs(this.steve.x - ic.obj.x);
+          if (dx < 30 && this.steve.y >= this.groundY - 80) {
+            this.hurtSteve(1);
+          }
+          // Shatter visual
+          for (let j = 0; j < 5; j++) {
+            const shard = this.add.rectangle(ic.obj.x + (Math.random() - 0.5) * 20, ic.obj.y, 3, 8, 0xC0E0F8).setDepth(50);
+            this.tweens.add({
+              targets: shard, x: shard.x + (Math.random() - 0.5) * 60, y: shard.y - 10 + Math.random() * 20,
+              alpha: 0, duration: 500, onComplete: () => shard.destroy(),
+            });
+          }
+          ic.obj.destroy();
+          this.icicles.splice(i, 1);
+        }
+      }
+    }
+    // Check if frozen state has expired
+    if (this.steveFrozen && now >= this.steveFrozenUntil) {
+      this.steveFrozen = false;
+      if (this.steveFreezeOverlay) { this.steveFreezeOverlay.destroy(); this.steveFreezeOverlay = null; }
+    }
+  }
+
+  spawnFallingIcicle() {
+    // Drop near Steve's general area, with a warning marker first
+    const targetX = this.steve.x + (Math.random() - 0.5) * 200;
+    const clampedX = Math.max(50, Math.min(ARENA_PIXEL_W - 50, targetX));
+    // Warning marker on the ground (red exclamation circle)
+    const marker = this.add.text(clampedX, this.groundY - 8, "❗", { fontSize: 22 }).setOrigin(0.5).setDepth(18);
+    // The icicle itself, at sky level
+    const ic = this.add.triangle(clampedX, 80, 0, 0, -10, -28, 10, -28, 0xC0E0F8).setStrokeStyle(2, 0x4080A8).setDepth(50);
+    this.icicles.push({ obj: ic, marker, state: "warning", warnMs: 800 });
+  }
+
+  // Frost breath: dragon's special attack in ice biome — freezes Steve briefly
+  freezeSteve() {
+    if (this.steveFrozen || this.steveInvincible || this.gameOver) return;
+    this.steveFrozen = true;
+    this.steveFrozenUntil = this.time.now + 1100;
+    Audio.hurt();
+    // Visual: ice crystals on Steve
+    this.steveFreezeOverlay = this.add.rectangle(0, -10, 36, 60, 0xA0E0FF, 0.5).setStrokeStyle(2, 0xFFFFFF, 0.9);
+    this.steve.add(this.steveFreezeOverlay);
+    // Brief "FROZEN!" popup
+    const fz = this.add.text(this.steve.x, this.steve.y - 80, "❄️ FROZEN!", {
+      fontFamily: "system-ui", fontSize: 18, fontStyle: "bold", color: "#A0E0FF", stroke: "#000", strokeThickness: 3,
+    }).setOrigin(0.5).setDepth(800);
+    this.tweens.add({ targets: fz, y: fz.y - 30, alpha: 0, duration: 1100, onComplete: () => fz.destroy() });
+    this.steveVx = 0;
+  }
+
+  // ═══════════════════════════════════════════════════════════════
+  // ZOMBIE BIOME — wave-based combat. Steve fights waves of zombies,
+  // then a Zombie King spawns. No flying dragon arrival.
+  // ═══════════════════════════════════════════════════════════════
+  setupZombieBiomeEffects() {
+    if (this.dragonDef.biome !== "zombie") return;
+    this.zombies = [];
+    this.zombiesKilled = 0;
+    this.zombiesNeededForKing = 12; // kill this many to summon the king
+    this.zombieLastSpawn = 0;
+    this.kingSummoned = false;
+    // Banner — wave counter + kill count
+    this.zombieWaveText = this.add.text(this.W / 2, 64, "WAVE 1: 0 / 12", {
+      fontFamily: "system-ui", fontSize: 14, fontStyle: "bold", color: "#80E060", stroke: "#000", strokeThickness: 3,
+    }).setOrigin(0.5).setDepth(801).setScrollFactor(0);
+    // Brief intro popup
+    this.time.delayedCall(800, () => {
+      this.showText(this.W / 2, this.H * 0.35, "🧟 ZOMBIES INCOMING 🧟", "#80E060", 24, 1800);
+    });
+  }
+
+  updateZombieBiome(delta) {
+    if (this.gameOver) return;
+    const now = this.time.now;
+    // Spawn zombies until we hit the threshold to summon the king.
+    // Faster spawn rate so the kid never runs out of targets to chase.
+    if (!this.kingSummoned && now - this.zombieLastSpawn > 1100) {
+      this.zombieLastSpawn = now;
+      // 1-3 zombies per spawn; more as count climbs
+      const count = this.zombiesKilled > 6 ? 3 : (this.zombiesKilled > 2 ? 2 : 1);
+      for (let i = 0; i < count; i++) this.spawnZombie();
+    }
+    // During king fight, occasional fodder zombies for chaos
+    if (this.kingSummoned && this.dragonState !== "dead" && now - this.zombieLastSpawn > 3500) {
+      this.zombieLastSpawn = now;
+      this.spawnZombie();
+    }
+    // Update each zombie
+    for (let i = this.zombies.length - 1; i >= 0; i--) {
+      const z = this.zombies[i];
+      if (z.dead) continue;
+      // AI: walk toward Steve
+      const dirX = (this.steve.x > z.obj.x) ? 1 : -1;
+      z.obj.x += dirX * z.speed;
+      z.obj.scaleX = -dirX; // face Steve
+      // Bobbing walk animation
+      z.bobT += delta;
+      z.obj.y = z.baseY + Math.sin(z.bobT * 0.012) * 2;
+      // Damage Steve on contact
+      const dx = Math.abs(this.steve.x - z.obj.x);
+      const dy = Math.abs(this.steve.y - z.obj.y);
+      if (dx < 30 && dy < 50 && !this.steveInvincible) {
+        this.hurtSteve(1);
+        // Knock zombie back so it doesn't repeatedly hit
+        z.obj.x += -dirX * 30;
+      }
+    }
+  }
+
+  spawnZombie() {
+    // Count only LIVING zombies — dead ones stay in the array briefly during their death tween
+    const alive = this.zombies.filter(z => !z.dead).length;
+    if (alive >= 6) return; // cap living onscreen zombies
+    // Also prune the array of fully-destroyed zombies to keep it from growing forever
+    this.zombies = this.zombies.filter(z => z.obj && z.obj.active);
+    // Spawn from off-screen on either side, near Steve's view
+    const side = Math.random() < 0.5 ? -1 : 1;
+    const cam = this.cameras.main;
+    const spawnX = side === -1 ? cam.scrollX - 30 : cam.scrollX + this.W + 30;
+    const spawnY = this.groundY - 26;
+    const z = this.add.container(spawnX, spawnY).setDepth(45);
+    // Body
+    const body = this.add.rectangle(0, 0, 22, 36, 0x607048).setStrokeStyle(2, 0x202810);
+    const head = this.add.rectangle(0, -28, 18, 18, 0x90A878).setStrokeStyle(2, 0x303820);
+    const eyeL = this.add.rectangle(-4, -28, 3, 3, 0xFF4040);
+    const eyeR = this.add.rectangle(4, -28, 3, 3, 0xFF4040);
+    // Outstretched arms
+    const armL = this.add.rectangle(-14, -8, 6, 24, 0x607048).setStrokeStyle(1, 0x202810);
+    const armR = this.add.rectangle(14, -8, 6, 24, 0x607048).setStrokeStyle(1, 0x202810);
+    // Legs
+    const legL = this.add.rectangle(-6, 22, 8, 14, 0x382818).setStrokeStyle(1, 0x180A04);
+    const legR = this.add.rectangle(6, 22, 8, 14, 0x382818).setStrokeStyle(1, 0x180A04);
+    z.add([legL, legR, body, armL, armR, head, eyeL, eyeR]);
+    this.zombies.push({
+      obj: z,
+      hp: 1,
+      speed: 1.2 + Math.random() * 0.5,
+      baseY: spawnY,
+      bobT: Math.random() * 1000,
+      dead: false,
+    });
+  }
+
+  // Called when Steve attacks — checks if any zombie was in range
+  checkZombieMeleeHit(weapon) {
+    if (!this.zombies) return false;
+    let hit = false;
+    for (const z of this.zombies) {
+      if (z.dead) continue;
+      const dx = Math.abs(this.steve.x - z.obj.x);
+      const dy = Math.abs(this.steve.y - z.obj.y);
+      if (dx < weapon.range && dy < 60) {
+        this.killZombie(z, weapon.damage);
+        hit = true;
+      }
+    }
+    return hit;
+  }
+
+  killZombie(z, damage = 1) {
+    z.hp -= damage;
+    if (z.hp <= 0) {
+      z.dead = true;
+      Audio.hit();
+      // Death animation: flop over and fade
+      this.tweens.add({
+        targets: z.obj, angle: 90, alpha: 0, y: z.obj.y + 10,
+        duration: 400, onComplete: () => z.obj.destroy(),
+      });
+      // "+1" popup
+      const dn = this.add.text(z.obj.x, z.obj.y - 40, "🧟❌", {
+        fontFamily: "system-ui", fontSize: 20, fontStyle: "bold", color: "#FF8030",
+      }).setOrigin(0.5).setDepth(100);
+      this.tweens.add({ targets: dn, y: dn.y - 30, alpha: 0, duration: 600, onComplete: () => dn.destroy() });
+      this.zombiesKilled++;
+      // Update wave counter
+      if (this.zombieWaveText) {
+        const remaining = Math.max(0, this.zombiesNeededForKing - this.zombiesKilled);
+        if (this.kingSummoned) {
+          this.zombieWaveText.setText("👑 BOSS FIGHT");
+        } else {
+          this.zombieWaveText.setText(`WAVE 1: ${this.zombiesKilled} / ${this.zombiesNeededForKing}`);
+        }
+      }
+      // Summon the king when threshold hit
+      if (!this.kingSummoned && this.zombiesKilled >= this.zombiesNeededForKing) {
+        this.summonZombieKing();
+      }
+    } else {
+      // Just flash + small knockback if hammer hits a Brute (we don't have brutes yet but reserve)
+      Audio.hit();
+      const knockDir = this.steve.x < z.obj.x ? 1 : -1;
+      this.tweens.add({ targets: z.obj, x: z.obj.x + knockDir * 20, duration: 200 });
+    }
+  }
+
+  summonZombieKing() {
+    this.kingSummoned = true;
+    // Bring the king onto the screen
+    const cam = this.cameras.main;
+    this.dragon.x = cam.scrollX + this.W + 80;
+    this.dragon.y = this.groundY - 50;
+    this.dragon.setVisible(true);
+    this.dragonArrived = true;
+    this.dragonState = "patrol";
+    // Big intro
+    this.cameras.main.shake(400, 0.02);
+    this.showText(this.W / 2, this.H * 0.35, "👑 ZOMBIE KING 👑", "#FFE060", 28, 2000);
+    if (this.titleBotText) this.titleBotText.setText("ZOMBIE KING");
+    if (this.zombieWaveText) this.zombieWaveText.setText("👑 BOSS FIGHT");
+  }
+
+  updateSteve(delta) {
+    if (!this.steve || !this.joystick) return;
+
+    // FROZEN: if Steve is frozen, lock movement & input. Still applies gravity.
+    if (this.steveFrozen) {
+      this.steveVx = 0;
+      this.steveVy += 0.6;
+      if (this.steveVy > 14) this.steveVy = 14;
+      this.moveSteveY(this.steveVy);
+      return;
+    }
+
+    // Horizontal movement — friction depends on biome (slippery ice = lower friction)
+    const moveSpeed = 4.2;
+    const friction = (this.iceFriction && this.steveOnGround) ? 0.95 : 0.85; // 0.95 = slidier
+    this.steveVx = this.joystick.dx * moveSpeed + (this.steveVx * friction);
+    if (Math.abs(this.steveVx) < 0.05) this.steveVx = 0;
+    if (Math.abs(this.joystick.dx) > 0.1) this.steveVx = this.joystick.dx * moveSpeed;
+
+    // Gravity
+    this.steveVy += 0.6;
+    if (this.steveVy > 14) this.steveVy = 14;
+
+    // Move
+    this.moveSteveX(this.steveVx);
+    this.moveSteveY(this.steveVy);
+
+    // Facing
+    if (this.joystick.dx > 0.1) this.steveFacing = 1;
+    else if (this.joystick.dx < -0.1) this.steveFacing = -1;
+    this.steve.scaleX = this.steveFacing;
+
+    // Lava death (fall off) — only relevant in lair zone
+    if (this.steve.y > ARENA_PIXEL_H - 8) {
+      this.hurtSteve(1);
+      // Respawn at the lair entrance, not all the way back to the forest
+      this.steve.x = 28 * TILE;
+      this.steve.y = this.groundY - 40;
+      this.steveVy = 0;
+    }
+
+    // Touching dragon when it's attacking — hurt (only if dragon has arrived)
+    if (this.dragonArrived && !this.steveInvincible) {
+      const dx = Math.abs(this.dragon.x - this.steve.x);
+      const dy = Math.abs(this.dragon.y - this.steve.y);
+      if (dx < 60 && dy < 50 && (this.dragonState === "attacking" || this.dragonState === "charging")) {
+        this.hurtSteve(1);
+      }
+    }
+
+    // Pickup collision — heart and coin
+    if (this.pickups) {
+      const halfW = this.steveHitW / 2;
+      const halfH = this.steveHitH / 2;
+      this.pickups.forEach(p => {
+        if (p.collected) return;
+        const dx = Math.abs(p.x - this.steve.x);
+        const dy = Math.abs(p.y - this.steve.y);
+        if (dx < halfW + 16 && dy < halfH + 16) {
+          this.collectPickup(p);
+        }
+      });
+    }
+
+    // Dragon arrival trigger — Steve crosses into the lair zone (skipped in zombie biome where king is summoned by kill count)
+    if (this.dragonDef.biome !== "zombie" && !this.dragonArrived && !this.gameOver && this.steve.x > this.zonePathEnd + 1 * TILE) {
+      this.dragonArrival();
+    }
+  }
+
+  collectPickup(pickup) {
+    pickup.collected = true;
+    if (pickup.kind === "heart") {
+      // Restore 1 heart
+      const wasFull = this.steveHearts >= this.steveMaxHearts;
+      if (!wasFull) {
+        this.steveHearts++;
+        this.updateHearts();
+      }
+      Audio.victory(); // little fanfare
+      // Screen pink flash
+      this.cameras.main.flash(180, 255, 100, 140, false);
+      // Big "+1 ❤️" popup
+      const heartFx = this.add.text(pickup.x, pickup.y - 10, "+1 ❤️", {
+        fontFamily: "system-ui", fontSize: 30, fontStyle: "bold", color: "#FF4080", stroke: "#FFFFFF", strokeThickness: 4,
+      }).setOrigin(0.5).setDepth(100);
+      this.tweens.add({ targets: heartFx, y: heartFx.y - 80, scale: { from: 0.5, to: 1.4 }, duration: 700, ease: "Back.easeOut" });
+      this.tweens.add({ targets: heartFx, alpha: 0, duration: 500, delay: 500, onComplete: () => heartFx.destroy() });
+      // Particle burst — pink hearts radiating outward
+      for (let i = 0; i < 8; i++) {
+        const angle = (i / 8) * Math.PI * 2;
+        const sparkle = this.add.text(pickup.x, pickup.y, "❤", { fontSize: 14, color: "#FF4080" }).setOrigin(0.5).setDepth(99);
+        this.tweens.add({
+          targets: sparkle,
+          x: pickup.x + Math.cos(angle) * 40,
+          y: pickup.y + Math.sin(angle) * 40,
+          alpha: 0, scale: 0.3,
+          duration: 600, ease: "Quad.easeOut",
+          onComplete: () => sparkle.destroy(),
+        });
+      }
+      // Steve does a happy bounce
+      this.tweens.add({ targets: this.steve, scaleY: { from: 1, to: 1.15 }, scaleX: { from: this.steveFacing, to: this.steveFacing * 0.9 }, duration: 150, yoyo: true });
+      // Briefly tint the heart icons in the HUD to highlight them
+      if (this.heartIcons) {
+        this.heartIcons.forEach(h => {
+          this.tweens.add({ targets: h, scale: { from: 1.6, to: 1 }, duration: 300, ease: "Back.easeOut" });
+        });
+      }
+    } else if (pickup.kind === "coin") {
+      this.coinsCollected++;
+      Audio.click();
+      // Bigger, gold "+1 ⭐" popup
+      const coinFx = this.add.text(pickup.x, pickup.y - 8, "+1 ⭐", {
+        fontFamily: "system-ui", fontSize: 26, fontStyle: "bold", color: "#FFE060", stroke: "#A06010", strokeThickness: 4,
+      }).setOrigin(0.5).setDepth(100);
+      this.tweens.add({ targets: coinFx, y: coinFx.y - 60, scale: { from: 0.6, to: 1.2 }, duration: 600, ease: "Back.easeOut" });
+      this.tweens.add({ targets: coinFx, alpha: 0, duration: 400, delay: 400, onComplete: () => coinFx.destroy() });
+      // Sparkle ring around the pickup point
+      for (let i = 0; i < 6; i++) {
+        const angle = (i / 6) * Math.PI * 2;
+        const sparkle = this.add.text(pickup.x, pickup.y, "✨", { fontSize: 12 }).setOrigin(0.5).setDepth(99);
+        this.tweens.add({
+          targets: sparkle,
+          x: pickup.x + Math.cos(angle) * 32,
+          y: pickup.y + Math.sin(angle) * 32,
+          alpha: 0, scale: 0.4,
+          duration: 500, ease: "Quad.easeOut",
+          onComplete: () => sparkle.destroy(),
+        });
+      }
+      // HUD coin counter punch
+      if (this.coinsLabel) {
+        this.coinsLabel.setText(`★ ${this.coinsCollected}`);
+        this.tweens.add({ targets: this.coinsLabel, scale: { from: 1.6, to: 1 }, duration: 300, ease: "Back.easeOut" });
+      }
+    }
+    // Pickup itself does a satisfying scale-up + spin away
+    this.tweens.add({ targets: pickup, alpha: 0, scale: 2, angle: 360, duration: 400, ease: "Quad.easeOut", onComplete: () => pickup.destroy() });
+  }
+
+  moveSteveX(dx) {
+    if (Math.abs(dx) < 0.01) return;
+    const halfW = this.steveHitW / 2;
+    const halfH = this.steveHitH / 2;
+    const newX = this.steve.x + dx;
+    // World bounds — with a small right-side inset so Steve stops a bit before the actual world edge.
+    // This prevents the corner case where the camera clamps at world bounds and Steve ends up
+    // directly under the on-screen action buttons.
+    const RIGHT_INSET = 60;
+    if (newX < halfW) { this.steve.x = halfW; this.steveVx = 0; return; }
+    if (newX > ARENA_PIXEL_W - halfW - RIGHT_INSET) { this.steve.x = ARENA_PIXEL_W - halfW - RIGHT_INSET; this.steveVx = 0; return; }
+    this.steve.x = newX;
+  }
+
+  moveSteveY(dy) {
+    if (Math.abs(dy) < 0.01) return;
+    const halfW = this.steveHitW / 2;
+    const halfH = this.steveHitH / 2;
+    const newY = this.steve.y + dy;
+
+    // Check ground/platform collision (only when falling)
+    if (dy > 0) {
+      // Test feet against any platform top
+      const feet = newY + halfH;
+      const oldFeet = this.steve.y + halfH;
+      const left = this.steve.x - halfW + 4;
+      const right = this.steve.x + halfW - 4;
+      // Ground
+      if (feet >= this.groundY && oldFeet <= this.groundY) {
+        this.steve.y = this.groundY - halfH;
+        this.steveVy = 0;
+        if (!this.steveOnGround) Audio.land();
+        this.steveOnGround = true;
+        this.steveJumpsLeft = 2;
+        return;
+      }
+      // Platforms
+      for (const p of this.platforms) {
+        if (right > p.x && left < p.x + p.w && feet >= p.y && oldFeet <= p.y + 4) {
+          this.steve.y = p.y - halfH;
+          this.steveVy = 0;
+          if (!this.steveOnGround) Audio.land();
+          this.steveOnGround = true;
+          this.steveJumpsLeft = 2;
+          return;
+        }
+      }
+    }
+    this.steve.y = newY;
+    if (dy > 0) this.steveOnGround = false;
+  }
+
+  updateDragon(delta) {
+    if (!this.dragon || this.dragonState === "dead") return;
+
+    // ZOMBIE BIOME: King walks on the ground toward Steve
+    if (this.dragonDef.biome === "zombie") {
+      if (!this.dragonArrived) return; // not summoned yet
+      // Walk toward Steve at ground level
+      const dx = this.steve.x - this.dragon.x;
+      if (Math.abs(dx) > 40) {
+        const walkSpeed = 1.6 * this.dragonDef.speed;
+        this.dragon.x += Math.sign(dx) * walkSpeed;
+        // Bobbing walk
+        this.dragon.y = (this.groundY - 50) + Math.sin(this.time.now * 0.012) * 3;
+      }
+      // Periodically swing the shovel — counts as attack
+      if (this.dragonState === "patrol" && Math.random() < 0.01 && Math.abs(dx) < 60) {
+        this.dragonState = "attacking";
+        this.cameras.main.shake(120, 0.01);
+        // Damage Steve if very close
+        if (Math.abs(dx) < 70) this.hurtSteve(1);
+        this.time.delayedCall(700, () => {
+          if (this.dragonState !== "dead") this.dragonState = "patrol";
+        });
+      }
+      // Face Steve
+      this.dragon.scaleX = (this.steve.x < this.dragon.x) ? -1 : 1;
+      return;
+    }
+
+    // Move toward target (if patrol/charging/recovering)
+    if (this.dragonState === "patrol" || this.dragonState === "charging" || this.dragonState === "recovering") {
+      const dx = this.dragonTargetX - this.dragon.x;
+      const dy = this.dragonTargetY - this.dragon.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist > 4) {
+        const speed = 2.5 * this.dragonDef.speed;
+        this.dragon.x += (dx / dist) * speed;
+        this.dragon.y += (dy / dist) * speed;
+      } else if (this.dragonState === "patrol") {
+        if (Math.random() < 0.02) {
+          this.dragonTargetX = Phaser.Math.Between(2 * TILE, ARENA_PIXEL_W - 2 * TILE);
+          this.dragonTargetY = Phaser.Math.Between(80, this.groundY - 5 * TILE);
+        }
+      }
+    }
+
+    // Face Steve (flip dragon based on Steve's relative position)
+    const facing = this.steve.x < this.dragon.x ? -1 : 1;
+    this.dragon.scaleX = facing;
+  }
+
+  updateFireballs(delta) {
+    if (!this.fireballs) return;
+    this.fireballs.forEach(fb => {
+      if (!fb.scene) return;
+      fb.x += fb.dx;
+      fb.y += fb.dy;
+      // Spin glow
+      fb.angle = (fb.angle || 0) + 8;
+
+      // Hit ground/platform — destroy + small explosion
+      const tx = Math.floor(fb.x / TILE);
+      const ty = Math.floor(fb.y / TILE);
+      if (this.isSolidAt(tx, ty)) {
+        this.fireballExplode(fb);
+        return;
+      }
+      // Out of bounds
+      if (fb.y > ARENA_PIXEL_H || fb.x < -50 || fb.x > ARENA_PIXEL_W + 50) {
+        this.fireballExplode(fb);
+        return;
+      }
+
+      // Hit Steve?
+      if (!this.steveInvincible) {
+        const ddx = Math.abs(fb.x - this.steve.x);
+        const ddy = Math.abs(fb.y - this.steve.y);
+        if (ddx < 22 && ddy < 32) {
+          this.hurtSteve(1);
+          this.fireballExplode(fb);
+          return;
+        }
+      }
+    });
+  }
+
+  fireballExplode(fb) {
+    if (!fb.scene) return;
+    const ex = fb.x, ey = fb.y;
+    // Burst
+    for (let i = 0; i < 6; i++) {
+      const angle = (i / 6) * Math.PI * 2;
+      const sp = this.add.circle(ex, ey, 4, this.dragonDef.glow).setDepth(80);
+      this.tweens.add({
+        targets: sp,
+        x: ex + Math.cos(angle) * 30,
+        y: ey + Math.sin(angle) * 30,
+        alpha: 0,
+        duration: 400,
+        onComplete: () => sp.destroy(),
+      });
+    }
+    const idx = this.fireballs.indexOf(fb);
+    if (idx >= 0) this.fireballs.splice(idx, 1);
+    fb.destroy();
+  }
+}
+
+// ══════════════════════════════════════════════════════════════════
+// PHASER GAME CONFIG
+// ══════════════════════════════════════════════════════════════════
+function startGame() {
+  const config = {
+    type: Phaser.AUTO,
+    parent: "game-container",
+    backgroundColor: "#200000",
+    input: {
+      activePointers: 3, // Enable up to 3 simultaneous touches (joystick + jump + attack)
+    },
+    scale: {
+      mode: Phaser.Scale.RESIZE,
+      autoCenter: Phaser.Scale.CENTER_BOTH,
+      width: window.innerWidth,
+      height: window.innerHeight,
+    },
+    scene: [BattleScene],
+  };
+  new Phaser.Game(config);
+}
+
+if (typeof Phaser === "undefined") {
+  const check = setInterval(() => {
+    if (typeof Phaser !== "undefined") { clearInterval(check); startGame(); }
+  }, 100);
+} else {
+  startGame();
+}
+</script>
+</body>
+</html>
